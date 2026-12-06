@@ -33,7 +33,7 @@ pub fn install() {
     let exe = exe();
     unsafe {
         RegDeleteTreeW(HKEY_CURRENT_USER, wide(ROOT).as_ptr());
-        set(ROOT, None, "Envoyer avec ScreenApp");
+        set(ROOT, None, &crate::i18n::tr("Envoyer avec ScreenApp"));
         set(ROOT, Some("Icon"), &format!("\"{exe}\",0"));
         set(&format!("{ROOT}\\command"), None, &format!("\"{exe}\" --upload \"default\" \"%1\""));
     }

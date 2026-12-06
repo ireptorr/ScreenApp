@@ -29,8 +29,6 @@ impl Tool {
     }
 }
 
-/// Couleurs proposées (COLORREF = 0x00BBGGRR).
-pub const PALETTE: [u32; 6] = [0x003C3CE8, 0x0000C8FF, 0x005ABE28, 0x00EB6325, 0x00FFFFFF, 0x00000000];
 
 /// Toutes les coordonnées sont celles de l'image plein écran.
 #[derive(Clone)]

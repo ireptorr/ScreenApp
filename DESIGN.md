@@ -15,7 +15,7 @@
 - Échelle (DIP) : titre 24 semi-gras, h2 14.5, corps 13.5, petit 12, libellé de section 11 semi-gras en capitales, touches 12 semi-gras.
 - Une ligne par défaut, jamais de débordement : retour à la ligne interdit, « … » si le texte ne tient pas. Les paragraphes utilisent les formats `*_wrap` explicitement.
 
-## 3. Couleurs (thème sombre uniquement)
+## 3. Couleurs (sombre par défaut, clair disponible)
 
 ### 3.1 Construction
 
@@ -50,6 +50,10 @@ Minimum mesuré sur les 4 surfaces (SIDEBAR, BG, CARD, CARD_HOVER) : TEXT 14.5, 
 
 Les bordures (STROKE 1.24:1 sur CARD) sont décoratives : un élément interactif se distingue aussi par son texte ou son icône.
 
+### 3.4 Thème clair
+
+Mêmes rôles (`Pal` dans ui.rs : `DARK` / `LIGHT`, accès par `P()`), papier chaud : BG #F7F5F2, SIDEBAR #EFECE7, CARD #FFFFFF, STROKE #DCD7D0, TEXT #1F1B17, MUTED #5E5850, SUBTLE #6B645C, ACCENT #9C5708 (ambre assombri, texte blanc dessus), GOOD #18733C, DANGER #B9342E. Contrastes ≥ 4.4 sur toutes les surfaces. Réglage : Auto (AppsUseLightTheme de Windows), Sombre, Clair. La capture (sélection, barre) reste sombre.
+
 ## 4. Formes et composants
 
 - Rayons : contrôles `R_CTRL` 6, cartes `R_CARD` 8, touches 5. Bordures 1 px.
@@ -65,5 +69,7 @@ Les bordures (STROKE 1.24:1 sur CARD) sont décoratives : un élément interacti
 Direct2D/DirectWrite immédiat dans `src/ui.rs` (constantes en tête de fichier), GDI dans `src/overlay.rs` et `src/toolbar.rs` (COLORREF 0x00BBGGRR). Pas de CSS ni de Tailwind.
 
 ## 6. Journal
+
+- 2026-12-06 — 0.8.0 : thème clair, langue FR/EN (textes traduits au dessin via `i18n::tr`).
 
 - 2026-12-06 — Refonte 0.5.1 : abandon du violet/cyan en dégradé et des emoji, passage au graphite chaud + ambre, touches dessinées, textes sur une ligne avec « … ».

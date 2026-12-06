@@ -186,3 +186,45 @@ pub fn clear() {
     let _ = std::fs::remove_file(file());
     let _ = std::fs::remove_dir_all(thumbs_dir());
 }
+
+/// Miniature de n'importe quel fichier (vidéo, PDF, image…) telle que l'Explorateur l'affiche.
+pub fn shell_thumb(path: &str) -> Option<crate::capture::Image> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::*;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let w = crate::util::wide(path);
+        let f: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
+        let bmp = f.GetImage(SIZE { cx: 160, cy: 100 }, SIIGBF_RESIZETOFIT).ok()?;
+        let mut bm = BITMAP::default();
+        GetObjectW(bmp, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as _));
+        let (bw, bh) = (bm.bmWidth, bm.bmHeight);
+        if bw <= 0 || bh <= 0 {
+            let _ = DeleteObject(bmp);
+            return None;
+        }
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = bw;
+        bi.bmiHeader.biHeight = -bh;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        let mut px = vec![0u8; (bw * bh * 4) as usize];
+        let dc = GetDC(None);
+        GetDIBits(dc, bmp, 0, bh as u32, Some(px.as_mut_ptr() as _), &mut bi, DIB_RGB_COLORS);
+        ReleaseDC(None, dc);
+        let _ = DeleteObject(bmp);
+        // Fond graphite derrière les icônes transparentes.
+        for p in px.chunks_exact_mut(4) {
+            let a = p[3] as u32;
+            for (i, bg) in [0x0Du32, 0x0B, 0x09].iter().enumerate() {
+                p[i] = ((p[i] as u32 * a + bg * (255 - a)) / 255) as u8;
+            }
+            p[3] = 255;
+        }
+        Some(crate::capture::Image { x: 0, y: 0, w: bw, h: bh, px })
+    }
+}

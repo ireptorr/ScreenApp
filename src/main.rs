@@ -7,6 +7,7 @@
 mod annotate;
 mod autostart;
 mod capture;
+mod i18n;
 mod shellmenu;
 mod config;
 mod dxgi;
@@ -81,6 +82,9 @@ fn cfg() -> Config {
 
 /// Appelé après chaque changement de réglages.
 pub fn on_config_changed() {
+    i18n::apply(&cfg().lang);
+    ui::apply_theme();
+    shellmenu::install();
     unsafe { refresh_tip(MAIN.load(Relaxed) as HWND) };
     ui::refresh();
 }
@@ -145,6 +149,8 @@ fn main() {
         }
         hotkeys::set(config.hotkeys());
         config::set_current(config.clone());
+        i18n::apply(&config.lang);
+        ui::apply_theme();
         log::line(&format!(
             "Démarrage v{} ; zone={} ; écran={} ; Outil Capture Windows sur Impr. écran={}",
             env!("CARGO_PKG_VERSION"),
@@ -408,8 +414,8 @@ unsafe fn show_balloon(hwnd: HWND, title: &str, text: &str, icon: u32) {
     let mut nid = tray_data(hwnd);
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = icon | NIIF_NOSOUND;
-    copy_wide(&mut nid.szInfoTitle, title);
-    copy_wide(&mut nid.szInfo, text);
+    copy_wide(&mut nid.szInfoTitle, &i18n::tr(title));
+    copy_wide(&mut nid.szInfo, &i18n::tr(text));
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
@@ -752,6 +758,13 @@ pub unsafe fn send_file(hwnd: HWND, dest: Option<Dest>) {
 }
 
 unsafe fn upload_path(hwnd: HWND, dest: Dest, kind: Kind, path: &str) {
+    // Dans l'historique tout de suite, avec la miniature de l'Explorateur ; le lien s'y ajoute à la fin.
+    let label = match kind {
+        Kind::Image => "Image",
+        Kind::Text => "Texte",
+        Kind::File => "Fichier",
+    };
+    history::add(label, path, "", history::shell_thumb(path).as_ref());
     let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let limit: u64 = match dest {
         Dest::Litterbox => 1000 << 20,
@@ -807,7 +820,7 @@ pub fn import_sxcu(path: &std::path::Path) -> Result<String, String> {
 unsafe fn show_menu(hwnd: HWND) {
     let c = cfg();
     let add = |menu: HMENU, id: usize, text: &str, flags: u32| {
-        AppendMenuW(menu, MF_STRING | flags, id, wide(text).as_ptr());
+        AppendMenuW(menu, MF_STRING | flags, id, wide(&i18n::tr(text)).as_ptr());
     };
     let has_last = LAST.with(|l| l.borrow().is_some());
     let last_flag = if has_last { 0 } else { MF_GRAYED };

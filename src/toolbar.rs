@@ -21,7 +21,7 @@ impl Btn {
         match self {
             Btn::Select => "Sélectionner la zone à capturer (S)",
             Btn::Tool(t) => t.label(),
-            Btn::Color => "Couleur (C, molette = épaisseur)",
+            Btn::Color => "Couleur : ouvrir la palette (C : suivante, molette : épaisseur)",
             Btn::Undo => "Annuler le dernier trait (Ctrl+Z)",
             Btn::Cancel => "Abandonner (Échap)",
             Btn::Ok => "Capturer (Entrée)",
@@ -263,7 +263,7 @@ pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
     if let Some(h) = look.hover {
         let font = make_font(s(13.0), FW_NORMAL as i32, "Segoe UI");
         let of = SelectObject(dc, font);
-        let text: Vec<u16> = h.label().encode_utf16().collect();
+        let text: Vec<u16> = crate::i18n::tr(h.label()).encode_utf16().collect();
         let mut sz = SIZE { cx: 0, cy: 0 };
         GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut sz);
         let pad = s(6.0);
