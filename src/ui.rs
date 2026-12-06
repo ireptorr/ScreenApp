@@ -96,6 +96,8 @@ enum Act {
     SendText,
     GitHub,
     OpenLog,
+    CheckUpdate,
+    InstallUpdate,
     Quit,
 }
 
@@ -574,6 +576,16 @@ unsafe fn draw_sidebar(p: &mut Painter, page: Page, c: &config::Config) {
         y += 44.0;
     }
 
+    // Mise à jour disponible : bandeau cliquable au-dessus de l'état.
+    if let crate::update::Status::Available { version, .. } = crate::update_status() {
+        let ur = R::new(12.0, WIN_H - 118.0, SIDE_W - 24.0, 44.0);
+        let hov = p.hit(ur, Act::Nav(Page::About));
+        p.fill_grad(ur, 10.0, if hov { rgb(0x9D74FF) } else { ACCENT_A }, if hov { rgb(0x5B9BFF) } else { ACCENT_B });
+        p.center(IC_UPLOAD, &p.f.icon, R::new(ur.x + 8.0, ur.y, 24.0, ur.h), TEXT);
+        p.left("Mise à jour dispo", &p.f.body_bold, R::new(ur.x + 38.0, ur.y + 4.0, ur.w - 40.0, 20.0), TEXT);
+        p.left(&format!("Version {version}"), &p.f.small, R::new(ur.x + 38.0, ur.y + 22.0, ur.w - 40.0, 18.0), rgb(0xE6E0FF));
+    }
+
     // État en bas du menu.
     let r = R::new(12.0, WIN_H - 64.0, SIDE_W - 24.0, 44.0);
     p.fill(r, 10.0, rgb(0x181B25));
@@ -808,6 +820,31 @@ unsafe fn draw_about(p: &mut Painter, r: R) {
         R::new(card.x + 116.0, card.y + 84.0, card.w - 140.0, 20.0),
         MUTED,
     );
+    // Mises à jour.
+    let uc = R::new(r.x, card.y + card.h + 16.0, r.w, 76.0);
+    p.card(uc);
+    let ib = R::new(uc.x + 18.0, uc.y + 18.0, 40.0, 40.0);
+    p.fill(ib, 10.0, rgb(0x232838));
+    p.center(IC_UPLOAD, &p.f.icon, ib, ACCENT_C);
+    use crate::update::Status;
+    let (title, desc, button): (String, String, Option<(&str, Act, bool)>) = match crate::update_status() {
+        Status::Idle => ("Mises à jour".into(), "ScreenApp vérifie à chaque démarrage.".into(), Some(("Vérifier", Act::CheckUpdate, false))),
+        Status::Checking => ("Recherche en cours…".into(), "Connexion à GitHub.".into(), None),
+        Status::UpToDate => ("Tu as la dernière version".into(), concat!("Version ", env!("CARGO_PKG_VERSION"), " à jour.").into(), Some(("Vérifier", Act::CheckUpdate, false))),
+        Status::Available { version, .. } => (
+            format!("Version {version} disponible"),
+            "Téléchargement et installation en un clic, ScreenApp redémarre toute seule.".into(),
+            Some(("Mettre à jour", Act::InstallUpdate, true)),
+        ),
+        Status::Downloading { version } => (format!("Installation de la version {version}…"), "ScreenApp va se fermer puis se relancer.".into(), None),
+        Status::Failed(e) => ("Vérification impossible".into(), e, Some(("Réessayer", Act::CheckUpdate, false))),
+    };
+    p.left(&title, &p.f.body_bold, R::new(uc.x + 72.0, uc.y + 16.0, uc.w - 240.0, 20.0), TEXT);
+    p.left(&desc, &p.f.small, R::new(uc.x + 72.0, uc.y + 38.0, uc.w - 240.0, 20.0), MUTED);
+    if let Some((label, a, primary)) = button {
+        p.button(R::new(uc.x + uc.w - 158.0, uc.y + 22.0, 140.0, 32.0), label, None, primary, a);
+    }
+
     let by = card.y + 120.0;
     p.button(R::new(card.x + 24.0, by, 150.0, 34.0), "Code source", Some(IC_LINK), false, Act::GitHub);
     p.button(R::new(card.x + 186.0, by, 170.0, 34.0), "Journal d'erreurs", None, false, Act::OpenLog);
@@ -866,6 +903,10 @@ unsafe fn redraw() {
     if let Some(h) = with(|u| u.hwnd) {
         InvalidateRect(h, null(), 0);
     }
+}
+
+pub fn is_visible() -> bool {
+    with(|u| unsafe { IsWindowVisible(u.hwnd) != 0 }).unwrap_or(false)
 }
 
 /// Réaffiche la fenêtre cachée pendant une capture lancée depuis elle.
@@ -941,6 +982,8 @@ unsafe fn act(a: Act) {
             PostMessageW(main, WM_COMMAND, crate::CMD_SEND_TEXT, 0);
         }
         Act::GitHub => crate::open_url("https://github.com/ireptorr/capt"),
+        Act::CheckUpdate => crate::check_update(),
+        Act::InstallUpdate => crate::install_update(),
         Act::OpenLog => {
             let p = config::data_dir().join("screenapp.log");
             if !p.exists() {

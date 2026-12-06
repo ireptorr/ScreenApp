@@ -15,6 +15,7 @@ mod output;
 mod overlay;
 mod toolbar;
 mod ui;
+mod update;
 mod upload;
 mod util;
 
@@ -61,6 +62,7 @@ thread_local! {
     static LAST: RefCell<Option<Last>> = const { RefCell::new(None) };
     static CLICK_OPENS: RefCell<Option<String>> = const { RefCell::new(None) }; // clic sur la notif
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    static UPDATE: RefCell<update::Status> = const { RefCell::new(update::Status::Idle) };
 }
 
 fn cfg() -> Config {
@@ -142,6 +144,7 @@ fn main() {
         if !background {
             ui::open(hwnd, None);
         }
+        update::check(hwnd, true);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -212,6 +215,20 @@ pub fn pick_folder(owner: HWND) -> Option<String> {
         }
         let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
         Some(String::from_utf16_lossy(&buf[..n]))
+    }
+}
+
+pub fn update_status() -> update::Status {
+    UPDATE.with(|u| u.borrow().clone())
+}
+
+pub fn check_update() {
+    update::check(MAIN.load(Relaxed) as HWND, false);
+}
+
+pub fn install_update() {
+    if let update::Status::Available { version, url } = update_status() {
+        update::install(MAIN.load(Relaxed) as HWND, version, url);
     }
 }
 
@@ -507,6 +524,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 2 => do_capture(hwnd, false),
                 _ => {}
             }
+            0
+        }
+        update::WM_UPDATE_STATUS => {
+            let st = *Box::from_raw(lp as *mut update::Status);
+            match &st {
+                update::Status::Available { version, .. } if !ui::is_visible() => {
+                    notify(hwnd, &format!("ScreenApp {version} est disponible"), "Ouvre l'app (onglet À propos) pour l'installer en un clic.", None);
+                }
+                update::Status::Failed(e) => log::line(&format!("Mise à jour : {e}")),
+                _ => {}
+            }
+            UPDATE.with(|u| *u.borrow_mut() = st);
+            ui::refresh();
             0
         }
         WM_UPLOAD_DONE => {

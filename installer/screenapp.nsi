@@ -5,7 +5,7 @@ RequestExecutionLevel user
 
 !define APP "ScreenApp"
 !ifndef VERSION
-  !define VERSION "0.3.0"
+  !define VERSION "0.3.1"
 !endif
 !define EXE "ScreenApp.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ScreenApp"
@@ -92,6 +92,18 @@ LangString DESC_STARTUP ${LANG_FRENCH} "ScreenApp démarre en silence avec Windo
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} $(DESC_DESKTOP)
   !insertmacro MUI_DESCRIPTION_TEXT ${SecStartup} $(DESC_STARTUP)
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+; Mise à jour silencieuse depuis l'app : on ne recrée pas les raccourcis optionnels.
+Function .onInit
+  IfSilent 0 +3
+    SectionSetFlags ${SecDesktop} 0
+    SectionSetFlags ${SecStartup} 0
+FunctionEnd
+
+Function .onInstSuccess
+  IfSilent 0 +2
+    Exec '"$INSTDIR\${EXE}"'
+FunctionEnd
 
 Section "Uninstall"
   !insertmacro CloseApp

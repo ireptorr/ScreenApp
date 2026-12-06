@@ -33,9 +33,23 @@ impl Drop for Handle {
 
 /// POST HTTPS ; renvoie (code HTTP, corps de la réponse).
 fn post(host: &str, path: &str, headers: &str, body: &[u8]) -> Result<(u32, String), String> {
+    request("POST", host, path, headers, body).map(|(st, b)| (st, String::from_utf8_lossy(&b).into_owned()))
+}
+
+/// GET HTTPS d'une URL complète (les redirections sont suivies).
+pub fn get(url: &str, headers: &str) -> Result<(u32, Vec<u8>), String> {
+    let rest = url.strip_prefix("https://").ok_or("adresse non sécurisée")?;
+    let (host, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    request("GET", host, path, headers, &[])
+}
+
+fn request(method: &str, host: &str, path: &str, headers: &str, body: &[u8]) -> Result<(u32, Vec<u8>), String> {
     unsafe {
         let session = Handle(WinHttpOpen(
-            wide("ScreenApp/0.3").as_ptr(),
+            wide(concat!("ScreenApp/", env!("CARGO_PKG_VERSION"))).as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             null(),
             null(),
@@ -51,7 +65,7 @@ fn post(host: &str, path: &str, headers: &str, body: &[u8]) -> Result<(u32, Stri
         }
         let req = Handle(WinHttpOpenRequest(
             conn.0,
-            wide("POST").as_ptr(),
+            wide(method).as_ptr(),
             wide(path).as_ptr(),
             null(),
             null(),
@@ -64,8 +78,8 @@ fn post(host: &str, path: &str, headers: &str, body: &[u8]) -> Result<(u32, Stri
         let h = wide(headers);
         let ok = WinHttpSendRequest(
             req.0,
-            h.as_ptr(),
-            u32::MAX, // longueur auto (chaîne terminée par 0)
+            if headers.is_empty() { null() } else { h.as_ptr() },
+            if headers.is_empty() { 0 } else { u32::MAX }, // longueur auto (chaîne terminée par 0)
             body.as_ptr() as _,
             body.len() as u32,
             body.len() as u32,
@@ -102,7 +116,7 @@ fn post(host: &str, path: &str, headers: &str, body: &[u8]) -> Result<(u32, Stri
                 break;
             }
         }
-        Ok((status, String::from_utf8_lossy(&out).into_owned()))
+        Ok((status, out))
     }
 }
 
