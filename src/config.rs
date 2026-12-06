@@ -41,6 +41,8 @@ pub struct Config {
     pub notify: bool,
     pub hk_region: Hotkey,
     pub hk_full: Hotkey,
+    pub hk_gif: Hotkey,
+    pub hk_window: Hotkey,
     pub image_dest: Dest,
     pub auto_upload: bool,
     pub file_dest: Dest,
@@ -64,6 +66,8 @@ impl Default for Config {
             notify: true,
             hk_region: Hotkey { mods: 0, vk: VK_SNAPSHOT as u32 },
             hk_full: Hotkey { mods: MOD_CONTROL, vk: VK_SNAPSHOT as u32 },
+            hk_gif: Hotkey { mods: MOD_SHIFT, vk: VK_SNAPSHOT as u32 },
+            hk_window: Hotkey { mods: MOD_ALT, vk: VK_SNAPSHOT as u32 },
             image_dest: Dest::Catbox,
             auto_upload: false,
             file_dest: Dest::Catbox,
@@ -91,6 +95,10 @@ fn parse_hotkey(v: &str) -> Option<Hotkey> {
 }
 
 impl Config {
+    pub fn hotkeys(&self) -> [Hotkey; 4] {
+        [self.hk_region, self.hk_full, self.hk_gif, self.hk_window]
+    }
+
     /// Charge les réglages ; `None` au tout premier lancement.
     pub fn load() -> Option<Config> {
         let text = std::fs::read_to_string(path())
@@ -116,6 +124,8 @@ impl Config {
                 "notify" => c.notify = v == "1",
                 "hotkey_region" => c.hk_region = parse_hotkey(v).unwrap_or(c.hk_region),
                 "hotkey_full" => c.hk_full = parse_hotkey(v).unwrap_or(c.hk_full),
+                "hotkey_gif" => c.hk_gif = parse_hotkey(v).unwrap_or(c.hk_gif),
+                "hotkey_window" => c.hk_window = parse_hotkey(v).unwrap_or(c.hk_window),
                 "upload" => {
                     // Ancienne version : un seul réglage d'envoi automatique.
                     let d = Dest::from_key(v);
@@ -143,10 +153,11 @@ impl Config {
             "# Réglages de ScreenApp (modifiables dans l'app)\r\n\
              save={}\r\nfolder={}\r\nannotate_always={}\r\nnotify={}\r\n\
              sound={}\r\nformat={}\r\njpeg_quality={}\r\ncursor={}\r\nhide_icons={}\r\n\
-             hotkey_region={},{}\r\nhotkey_full={},{}\r\nimage_dest={}\r\nauto_upload={}\r\nfile_dest={}\r\ntext_dest={}\r\nimgur_client_id={}\r\nwelcome_done={}\r\ntray_hint_shown={}\r\n",
+             hotkey_region={},{}\r\nhotkey_full={},{}\r\nhotkey_gif={},{}\r\nhotkey_window={},{}\r\nimage_dest={}\r\nauto_upload={}\r\nfile_dest={}\r\ntext_dest={}\r\nimgur_client_id={}\r\nwelcome_done={}\r\ntray_hint_shown={}\r\n",
             b(self.save), self.folder, b(self.annotate), b(self.notify),
             b(self.sound), self.format.ext(), self.jpeg_quality, b(self.cursor), b(self.hide_icons),
             self.hk_region.mods, self.hk_region.vk, self.hk_full.mods, self.hk_full.vk,
+            self.hk_gif.mods, self.hk_gif.vk, self.hk_window.mods, self.hk_window.vk,
             self.image_dest.key(), b(self.auto_upload), self.file_dest.key(), self.text_dest.key(), self.imgur_id, b(self.welcome_done), b(self.tray_hint_shown),
         );
         let p = path();
@@ -200,7 +211,7 @@ pub fn update(f: impl FnOnce(&mut Config)) {
     let mut c = get();
     f(&mut c);
     c.save();
-    crate::hotkeys::set(c.hk_region, c.hk_full);
+    crate::hotkeys::set(c.hotkeys());
     set_current(c);
     crate::on_config_changed();
 }

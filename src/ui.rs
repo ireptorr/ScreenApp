@@ -66,6 +66,9 @@ const IC_CAMERA: &str = "\u{E722}";
 const IC_LINK: &str = "\u{E71B}";
 const IC_PASTE: &str = "\u{E77F}";
 const IC_VIDEO: &str = "\u{E714}";
+const IC_HISTORY: &str = "\u{E81C}";
+const IC_GIF: &str = "\u{E7C8}"; // enregistrement
+const IC_WINDOW: &str = "\u{E737}";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
@@ -73,6 +76,7 @@ pub enum Page {
     Capture,
     Keys,
     Upload,
+    History,
     About,
 }
 
@@ -82,6 +86,11 @@ enum Act {
     WelcomeDone,
     CaptureRegion,
     CaptureFull,
+    CaptureGif,
+    HistOpen(usize),
+    HistCopy(usize),
+    HistFolder(usize),
+    HistClear,
     OpenFolder,
     ToggleSave,
     ChangeFolder,
@@ -162,6 +171,7 @@ struct Ui {
     edit_rect: Option<R>,
     tests: [Option<(String, bool)>; 3],
     customs: Vec<String>,
+    history: Vec<crate::history::Entry>,
 }
 
 thread_local! {
@@ -267,6 +277,7 @@ pub fn open(main: HWND, page: Option<Page>) {
                 edit_rect: None,
                 tests: [None, None, None],
                 customs: Vec::new(),
+                history: Vec::new(),
             })
         });
         let _ = welcome;
@@ -557,6 +568,10 @@ unsafe fn render(u: &mut Ui) {
                 u.customs = customs.iter().map(|c| c.name.clone()).collect();
                 u.edit_rect = draw_upload(&mut p, content, &c, &u.tests, &customs)
             }
+            Page::History => {
+                u.history = crate::history::load();
+                draw_history(&mut p, content, &u.history)
+            }
             Page::About => draw_about(&mut p, content),
         }
     }
@@ -583,6 +598,7 @@ unsafe fn draw_sidebar(p: &mut Painter, page: Page, c: &config::Config) {
         (Page::Capture, IC_CAMERA, "Capture"),
         (Page::Keys, IC_KEYBOARD, "Raccourcis"),
         (Page::Upload, IC_UPLOAD, "Envoi en ligne"),
+        (Page::History, IC_HISTORY, "Historique"),
         (Page::About, IC_INFO, "À propos"),
     ];
     let mut y = 96.0;
@@ -644,17 +660,21 @@ unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
         y = 116.0;
     }
 
-    // Deux grandes actions.
-    let gap = 16.0;
+    // Quatre actions.
+    let gap = 14.0;
     let cw = (r.w - gap) / 2.0;
+    let ch = 92.0;
+    let gif_label = if crate::recorder::is_running() { "Arrêter le GIF" } else { "Enregistrer un GIF" };
     for (i, (ic, title, key, act)) in [
         (IC_CROP, "Capturer une zone", config::hotkey_text(c.hk_region), Act::CaptureRegion),
         (IC_FULL, "Écran entier", config::hotkey_text(c.hk_full), Act::CaptureFull),
+        (IC_GIF, gif_label, config::hotkey_text(c.hk_gif), Act::CaptureGif),
+        (IC_WINDOW, "Fenêtre active", config::hotkey_text(c.hk_window), Act::Nav(Page::Keys)),
     ]
     .into_iter()
     .enumerate()
     {
-        let cr = R::new(r.x + i as f32 * (cw + gap), y, cw, 128.0);
+        let cr = R::new(r.x + (i % 2) as f32 * (cw + gap), y + (i / 2) as f32 * (ch + gap), cw, ch);
         let hov = p.hit(cr, act);
         p.fill(cr, 16.0, if hov { CARD_HOVER } else { CARD });
         if hov {
@@ -665,13 +685,14 @@ unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
         } else {
             p.stroke(cr, 16.0, STROKE, 1.0);
         }
-        let ib = R::new(cr.x + 20.0, cr.y + 20.0, 44.0, 44.0);
+        let ib = R::new(cr.x + 18.0, cr.y + (ch - 44.0) / 2.0, 44.0, 44.0);
         p.fill_grad(ib, 12.0, ACCENT_A, ACCENT_B);
         p.center(ic, &p.f.icon_big, ib.inset(0.0, -2.0), TEXT);
-        p.left(title, &p.f.h2, R::new(cr.x + 20.0, cr.y + 74.0, cw - 40.0, 22.0), TEXT);
-        p.left(&key, &p.f.small, R::new(cr.x + 20.0, cr.y + 96.0, cw - 40.0, 18.0), MUTED);
+        p.left(title, &p.f.h2, R::new(cr.x + 78.0, cr.y + 24.0, cw - 96.0, 22.0), TEXT);
+        let sub = if i == 3 { format!("{key} · depuis n'importe quelle app") } else { key };
+        p.left(&sub, &p.f.small, R::new(cr.x + 78.0, cr.y + 48.0, cw - 96.0, 18.0), MUTED);
     }
-    y += 128.0 + 20.0;
+    y += 2.0 * ch + gap + 18.0;
 
     // Destination.
     let dr = R::new(r.x, y, r.w, 76.0);
@@ -692,7 +713,7 @@ unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
 
     if y + 40.0 < WIN_H {
         p.left(
-            "Astuce : après la sélection, 1 à 6 changent d'outil, molette = épaisseur, Ctrl+Z annule, Entrée valide.",
+            "Astuce : Maj en relâchant pour dessiner, C pendant la sélection copie la couleur du pixel.",
             &p.f.small,
             R::new(r.x, y, r.w, 36.0),
             MUTED,
@@ -794,26 +815,30 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
 
 unsafe fn draw_keys(p: &mut Painter, r: R, c: &config::Config, recording: Option<u8>) {
     page_header(p, r, "Raccourcis", "Clique sur une touche puis appuie sur la combinaison de ton choix.");
-    let card = R::new(r.x, 112.0, r.w, 3.0 * 68.0 + 8.0);
+    let rh = 60.0;
+    let card = R::new(r.x, 108.0, r.w, 5.0 * rh + 8.0);
     p.card(card);
     let mut y = card.y + 4.0;
     for (i, title, desc, hk) in [
-        (1u8, "Capturer une zone", "Sélectionne : c'est copié aussitôt. Maj en relâchant pour dessiner.", c.hk_region),
+        (1u8, "Capturer une zone", "Copiée dès la sélection. Maj en relâchant pour dessiner.", c.hk_region),
         (2u8, "Capturer l'écran entier", "Tous les moniteurs, sans rien demander.", c.hk_full),
+        (3u8, "Enregistrer un GIF", "Choisis la zone ; rappuie pour arrêter (30 s max).", c.hk_gif),
+        (4u8, "Capturer la fenêtre active", "La fenêtre au premier plan, sans son ombre.", c.hk_window),
     ] {
-        let row = R::new(card.x + 20.0, y, card.w - 40.0, 68.0);
-        p.row_text(row, title, desc);
+        let row = R::new(card.x + 20.0, y, card.w - 40.0, rh);
+        p.left(title, &p.f.body_bold, R::new(row.x, row.y + 8.0, row.w - 210.0, 20.0), TEXT);
+        p.left(desc, &p.f.small, R::new(row.x, row.y + 28.0, row.w - 210.0, 20.0), MUTED);
         let rec = recording == Some(i);
         let label = if rec { "Appuie sur une touche…".to_string() } else { config::hotkey_text(hk) };
-        p.chip(R::new(row.x + row.w - 190.0, row.y + 16.0, 190.0, 36.0), &label, rec, Act::Record(i));
-        p.separator(row.x, y + 68.0, row.w);
-        y += 68.0;
+        p.chip(R::new(row.x + row.w - 190.0, row.y + 12.0, 190.0, 36.0), &label, rec, Act::Record(i));
+        p.separator(row.x, y + rh, row.w);
+        y += rh;
     }
-    let row = R::new(card.x + 20.0, y, card.w - 40.0, 68.0);
+    let row = R::new(card.x + 20.0, y - 4.0, card.w - 40.0, rh + 4.0);
     p.row_text(row, "Remplacer l'Outil Capture de Windows", "Windows 11 ouvre son propre outil avec Impr. écran : activé, la touche revient à ScreenApp.");
     p.toggle(R::new(row.x + row.w - 60.0, row.y, 60.0, row.h), !crate::autostart::snipping_on_printscreen(), Act::ToggleSnip);
 
-    let by = card.y + card.h + 18.0;
+    let by = card.y + card.h + 14.0;
     p.button(R::new(r.x, by, 180.0, 34.0), "Rétablir par défaut", None, false, Act::ResetKeys);
     p.left(
         "Les touches sont interceptées avant les jeux, même en plein écran. Échap annule l'enregistrement.",
@@ -928,6 +953,58 @@ unsafe fn draw_upload(
         }
     }
     edit
+}
+
+unsafe fn draw_history(p: &mut Painter, r: R, items: &[crate::history::Entry]) {
+    page_header(p, r, "Historique", "Tes dernières captures, GIF et liens envoyés.");
+    if !items.is_empty() {
+        p.button(R::new(r.x + r.w - 120.0, 30.0, 120.0, 34.0), "Effacer", None, false, Act::HistClear);
+    }
+    if items.is_empty() {
+        let card = R::new(r.x, 112.0, r.w, 120.0);
+        p.card(card);
+        p.center("Rien pour l'instant : tes prochaines captures apparaîtront ici.", &p.f.body, card, MUTED);
+        return;
+    }
+    let rh = 54.0;
+    let mut y = 108.0;
+    for (i, e) in items.iter().enumerate() {
+        if y + rh > WIN_H - 12.0 {
+            break;
+        }
+        let row = R::new(r.x, y, r.w, rh - 6.0);
+        p.fill(row, 12.0, CARD);
+        p.stroke(row, 12.0, STROKE, 1.0);
+        // Badge du type.
+        let badge = R::new(row.x + 12.0, row.y + 12.0, 70.0, 24.0);
+        p.fill(badge, 7.0, if e.kind == "GIF" { rgb(0x3A2350) } else { rgb(0x232838) });
+        p.center(&e.kind, &p.f.small, badge, if e.kind == "GIF" { rgb(0xD8B4FE) } else { ACCENT_C });
+        let name = if !e.path.is_empty() {
+            std::path::Path::new(&e.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| e.path.clone())
+        } else if !e.link.is_empty() {
+            e.link.clone()
+        } else {
+            "Presse-papiers seulement".to_string()
+        };
+        p.left(&name, &p.f.body_bold, R::new(row.x + 96.0, row.y + 4.0, row.w - 96.0 - 250.0, 22.0), TEXT);
+        let sub = if e.link.is_empty() { e.when.clone() } else { format!("{} · {}", e.when, e.link) };
+        p.left(&sub, &p.f.small, R::new(row.x + 96.0, row.y + 24.0, row.w - 96.0 - 250.0, 18.0), MUTED);
+        let mut bx = row.x + row.w - 12.0;
+        let exists = !e.path.is_empty() && std::path::Path::new(&e.path).exists();
+        if !e.link.is_empty() {
+            bx -= 92.0;
+            p.button(R::new(bx, row.y + 8.0, 92.0, 32.0), "Lien", Some(IC_LINK), false, Act::HistCopy(i));
+            bx -= 8.0;
+        }
+        if exists {
+            bx -= 72.0;
+            p.button(R::new(bx, row.y + 8.0, 72.0, 32.0), "Dossier", None, false, Act::HistFolder(i));
+            bx -= 8.0;
+            bx -= 72.0;
+            p.button(R::new(bx, row.y + 8.0, 72.0, 32.0), "Ouvrir", None, false, Act::HistOpen(i));
+        }
+        y += rh;
+    }
 }
 
 unsafe fn draw_about(p: &mut Painter, r: R) {
@@ -1067,6 +1144,32 @@ unsafe fn act(a: Act) {
             let id = if a == Act::CaptureRegion { crate::CMD_REGION } else { crate::CMD_FULL };
             PostMessageW(main, WM_COMMAND, id, 1);
         }
+        Act::CaptureGif => {
+            if !crate::recorder::is_running() {
+                ShowWindow(hwnd, SW_HIDE);
+                PostMessageW(main, WM_COMMAND, crate::CMD_GIF, 1);
+            } else {
+                PostMessageW(main, WM_COMMAND, crate::CMD_GIF, 0);
+            }
+        }
+        Act::HistOpen(i) => {
+            if let Some(e) = with(|u| u.history.get(i).cloned()).flatten() {
+                crate::open_url(&e.path);
+            }
+        }
+        Act::HistFolder(i) => {
+            if let Some(e) = with(|u| u.history.get(i).cloned()).flatten() {
+                let arg = wide(&format!("/select,\"{}\"", e.path));
+                windows_sys::Win32::UI::Shell::ShellExecuteW(null_mut(), wide("open").as_ptr(), wide("explorer.exe").as_ptr(), arg.as_ptr(), null(), SW_SHOWNORMAL);
+            }
+        }
+        Act::HistCopy(i) => {
+            if let Some(e) = with(|u| u.history.get(i).cloned()).flatten() {
+                crate::output::copy_text(main, &e.link);
+                crate::notify_always_info("Lien copié", &e.link);
+            }
+        }
+        Act::HistClear => crate::history::clear(),
         Act::OpenFolder => {
             PostMessageW(main, WM_COMMAND, crate::CMD_FOLDER, 0);
         }
@@ -1095,6 +1198,8 @@ unsafe fn act(a: Act) {
             config::update(|c| {
                 c.hk_region = d.hk_region;
                 c.hk_full = d.hk_full;
+                c.hk_gif = d.hk_gif;
+                c.hk_window = d.hk_window;
             });
         }
         Act::ImgurHelp => crate::open_url("https://api.imgur.com/oauth2/addclient"),
@@ -1250,9 +1355,15 @@ unsafe fn on_key_recorded(vk: u32, mods: u32) {
     let hk = config::Hotkey { mods, vk };
     // Touche inconnue de la liste : on garde quand même (le nom affichera « ? »).
     config::update(|c| {
-        let (mine, other) = if which == 1 { (&mut c.hk_region, c.hk_full) } else { (&mut c.hk_full, c.hk_region) };
-        if other != hk {
-            *mine = hk;
+        let others: Vec<config::Hotkey> = c.hotkeys().iter().enumerate().filter(|(i, _)| *i + 1 != which as usize).map(|(_, k)| *k).collect();
+        if others.contains(&hk) {
+            return; // déjà utilisé par un autre raccourci
+        }
+        match which {
+            1 => c.hk_region = hk,
+            2 => c.hk_full = hk,
+            3 => c.hk_gif = hk,
+            _ => c.hk_window = hk,
         }
     });
     redraw();

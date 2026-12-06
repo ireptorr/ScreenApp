@@ -227,3 +227,25 @@ pub fn clipboard_text(owner: HWND) -> Option<String> {
         out
     }
 }
+
+/// Met un fichier dans le presse-papiers (coller dans Discord, l'Explorateur…).
+pub fn copy_file(owner: HWND, path: &std::path::Path) -> bool {
+    unsafe {
+        if OpenClipboard(owner) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        // DROPFILES (20 octets) + chemin UTF-16 + double zéro final.
+        let w: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0, 0]).collect();
+        let size = 20 + w.len() * 2;
+        let h = global_from(size, |buf| {
+            buf[..20].fill(0);
+            buf[0..4].copy_from_slice(&20u32.to_le_bytes()); // pFiles
+            buf[16..20].copy_from_slice(&1u32.to_le_bytes()); // fWide
+            std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, buf[20..].as_mut_ptr(), w.len() * 2);
+        });
+        let ok = !h.is_null() && !SetClipboardData(15 /* CF_HDROP */, h).is_null();
+        CloseClipboard();
+        ok
+    }
+}

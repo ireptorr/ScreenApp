@@ -94,6 +94,9 @@ struct State {
     done: bool,
     result: Option<Image>,
     annotate: bool,
+    rect_only: bool,
+    out_rect: Option<RECT>,
+    picked: Option<u32>,
 }
 
 thread_local! {
@@ -114,6 +117,24 @@ fn inside(r: &RECT, p: (i32, i32)) -> bool {
 
 /// Affiche le sélecteur ; renvoie la zone choisie, annotations comprises.
 pub fn select_region(img: &Image, annotate: bool) -> Option<Image> {
+    select(img, annotate, false).0
+}
+
+/// Sélection seule (pour le GIF) : renvoie le rectangle en coordonnées écran.
+pub fn select_rect(img: &Image) -> Option<RECT> {
+    select(img, false, true).1.map(|r| RECT { left: r.left + img.x, top: r.top + img.y, right: r.right + img.x, bottom: r.bottom + img.y })
+}
+
+/// Couleur copiée avec la touche C pendant la sélection (0x00RRGGBB), le cas échéant.
+pub fn take_picked_color() -> Option<u32> {
+    PICKED.with(|p| p.take())
+}
+
+thread_local! {
+    static PICKED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+fn select(img: &Image, annotate: bool, rect_only: bool) -> (Option<Image>, Option<RECT>) {
     unsafe {
         let hinst = GetModuleHandleW(null());
         let class = wide("ScreenAppOverlay");
@@ -152,6 +173,9 @@ pub fn select_region(img: &Image, annotate: bool) -> Option<Image> {
             done: false,
             result: None,
             annotate,
+            rect_only,
+            out_rect: None,
+            picked: None,
         };
         drop(dim);
         STATE.with(|s| *s.borrow_mut() = Some(state));
@@ -194,7 +218,14 @@ pub fn select_region(img: &Image, annotate: bool) -> Option<Image> {
             end_text(hwnd, false);
             DestroyWindow(hwnd);
         }
-        STATE.with(|s| s.borrow_mut().take())?.result
+        let st = STATE.with(|s| s.borrow_mut().take());
+        match st {
+            Some(st) => {
+                PICKED.with(|p| p.set(st.picked));
+                (st.result, st.out_rect)
+            }
+            None => (None, None),
+        }
     }
 }
 
@@ -416,6 +447,11 @@ unsafe fn paint(hwnd: HWND) {
             }
         };
 
+        // Loupe (pendant la sélection) : zoom ×8 autour du curseur + couleur du pixel.
+        if matches!(st.mode, Mode::Select { .. }) {
+            draw_loupe(st, b);
+        }
+
         if let Some(r) = sel {
             let mut f = RECT { left: r.left - 1, top: r.top - 1, right: r.right + 1, bottom: r.bottom + 1 };
             FrameRect(b, &f, accent);
@@ -449,6 +485,61 @@ unsafe fn paint(hwnd: HWND) {
         BitBlt(hdc, p.left, p.top, p.right - p.left, p.bottom - p.top, b, p.left, p.top, SRCCOPY);
     });
     EndPaint(hwnd, &ps);
+}
+
+unsafe fn draw_loupe(st: &State, b: HDC) {
+    let full = &*st.full;
+    let (cx, cy) = st.cur;
+    let n = 15; // pixels source
+    let z = (8.0 * st.scale).round() as i32; // facteur de zoom
+    let size = n * z;
+    let off = (24.0 * st.scale) as i32;
+    let label_h = (22.0 * st.scale) as i32;
+    let mut x = cx + off;
+    let mut y = cy + off;
+    if x + size > st.w {
+        x = cx - off - size;
+    }
+    if y + size + label_h > st.h {
+        y = cy - off - size - label_h;
+    }
+    SetStretchBltMode(b, COLORONCOLOR);
+    StretchBlt(b, x, y, size, size, st.bright.dc, cx - n / 2, cy - n / 2, n, n, SRCCOPY);
+    // Grille légère + pixel central.
+    let grid = CreateSolidBrush(0x00302020);
+    for i in 1..n {
+        FillRect(b, &RECT { left: x + i * z, top: y, right: x + i * z + 1, bottom: y + size }, grid);
+        FillRect(b, &RECT { left: x, top: y + i * z, right: x + size, bottom: y + i * z + 1 }, grid);
+    }
+    DeleteObject(grid);
+    let white = CreateSolidBrush(0x00FFFFFF);
+    let c = n / 2;
+    FrameRect(b, &RECT { left: x + c * z - 1, top: y + c * z - 1, right: x + (c + 1) * z + 1, bottom: y + (c + 1) * z + 1 }, white);
+    DeleteObject(white);
+    let accent = CreateSolidBrush(ACCENT);
+    FrameRect(b, &RECT { left: x - 1, top: y - 1, right: x + size + 1, bottom: y + size + 1 }, accent);
+    DeleteObject(accent);
+    // Couleur + position.
+    let i = ((cy * full.w + cx) * 4) as usize;
+    let (pb, pg, pr) = if i + 2 < full.px.len() { (full.px[i], full.px[i + 1], full.px[i + 2]) } else { (0, 0, 0) };
+    let bg = CreateSolidBrush(0x00261E1A);
+    let lr = RECT { left: x, top: y + size + 2, right: x + size, bottom: y + size + 2 + label_h };
+    FillRect(b, &lr, bg);
+    DeleteObject(bg);
+    let sw = CreateSolidBrush(((pb as u32) << 16) | ((pg as u32) << 8) | pr as u32);
+    let pad = (4.0 * st.scale) as i32;
+    FillRect(b, &RECT { left: lr.left + pad, top: lr.top + pad, right: lr.left + label_h - pad, bottom: lr.bottom - pad }, sw);
+    DeleteObject(sw);
+    let text: Vec<u16> = format!("#{pr:02X}{pg:02X}{pb:02X}   {}, {}   C : copier", cx, cy).encode_utf16().collect();
+    let font = make_font((11.0 * st.scale) as i32 + 1, FW_NORMAL as i32, "Segoe UI");
+    let of = SelectObject(b, font);
+    SetBkMode(b, TRANSPARENT as _);
+    SetTextColor(b, 0x00F5EEEC);
+    let mut tr = RECT { left: lr.left + label_h, top: lr.top, right: lr.right, bottom: lr.bottom };
+    let mut t = text.clone();
+    DrawTextW(b, t.as_mut_ptr(), t.len() as i32, &mut tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
+    SelectObject(b, of);
+    DeleteObject(font);
 }
 
 unsafe fn on_lbutton_down(hwnd: HWND, p: (i32, i32)) {
@@ -515,6 +606,13 @@ unsafe fn on_lbutton_up(hwnd: HWND) {
     })
     .flatten();
     if let Some(r) = to_edit {
+        if with(|st| st.rect_only).unwrap_or(false) {
+            with(|st| {
+                st.out_rect = Some(r);
+                st.done = true;
+            });
+            return;
+        }
         begin_edit(r);
         // Par défaut la zone part tout de suite ; Maj (ou le réglage) ouvre les outils de dessin.
         let shift = GetKeyState(VK_SHIFT as i32) < 0;
@@ -527,6 +625,21 @@ unsafe fn on_lbutton_up(hwnd: HWND) {
 
 unsafe fn on_key(hwnd: HWND, key: u16) {
     let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+    let selecting = with(|st| matches!(st.mode, Mode::Select { .. })).unwrap_or(false);
+    if selecting && key == b'C' as u16 && !ctrl {
+        // Pipette : couleur du pixel sous le curseur.
+        with(|st| {
+            let full = &*st.full;
+            let (x, y) = st.cur;
+            let i = ((y * full.w + x) * 4) as usize;
+            if i + 2 < full.px.len() {
+                let (b, g, r) = (full.px[i] as u32, full.px[i + 1] as u32, full.px[i + 2] as u32);
+                st.picked = Some((r << 16) | (g << 8) | b);
+                st.done = true;
+            }
+        });
+        return;
+    }
     match key {
         VK_ESCAPE => finish(None),
         VK_RETURN => validate(hwnd),

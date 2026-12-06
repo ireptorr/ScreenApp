@@ -17,22 +17,24 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-/// wParam = 1 (zone) ou 2 (écran entier) ; lParam = 0 (appui) ou 1 (relâchement seul).
+/// wParam = 1 (zone), 2 (écran entier), 3 (GIF), 4 (fenêtre active) ; lParam = 0 (appui) ou 1 (relâchement seul).
 pub const WM_HOTKEY_HIT: u32 = WM_APP + 2;
 /// wParam = touche virtuelle, lParam = modificateurs (MOD_*). Envoyé en mode enregistrement.
 pub const WM_KEY_RECORDED: u32 = WM_APP + 4;
 
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 static RECORD_TO: AtomicIsize = AtomicIsize::new(0);
-static KEYS: [AtomicU32; 4] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+const N: usize = 4;
+static KEYS: [AtomicU32; N * 2] = [const { AtomicU32::new(0) }; N * 2];
 static DOWN: AtomicU32 = AtomicU32::new(0); // touche de raccourci enfoncée (anti-répétition)
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
-pub fn set(region: Hotkey, full: Hotkey) {
-    KEYS[0].store(region.mods, Relaxed);
-    KEYS[1].store(region.vk, Relaxed);
-    KEYS[2].store(full.mods, Relaxed);
-    KEYS[3].store(full.vk, Relaxed);
+/// Raccourcis dans l'ordre : zone, écran entier, GIF, fenêtre active.
+pub fn set(keys: [Hotkey; N]) {
+    for (i, k) in keys.iter().enumerate() {
+        KEYS[i * 2].store(k.mods, Relaxed);
+        KEYS[i * 2 + 1].store(k.vk, Relaxed);
+    }
 }
 
 /// Les deux prochaines touches iront à `hwnd` (0 pour arrêter).
@@ -101,7 +103,8 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
 
         if !injected && !PAUSED.load(Relaxed) {
             let mods = current_mods();
-            for (id, base) in [(1usize, 0usize), (2, 2)] {
+            for i in 0..N {
+                let (id, base) = (i + 1, i * 2);
                 let (m, vk) = (KEYS[base].load(Relaxed), KEYS[base + 1].load(Relaxed));
                 if vk == 0 || k.vkCode != vk || mods != m {
                     continue;

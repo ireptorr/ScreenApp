@@ -9,11 +9,13 @@ mod autostart;
 mod capture;
 mod config;
 mod dxgi;
+mod history;
 mod hotkeys;
 mod json;
 mod log;
 mod output;
 mod overlay;
+mod recorder;
 mod toolbar;
 mod ui;
 mod update;
@@ -40,6 +42,7 @@ const WM_UPLOAD_DONE: u32 = WM_APP + 3; // lParam = Box<UploadDone>
 struct UploadDone {
     result: Result<String, String>,
     test: bool,
+    name: String,
 }
 
 pub const CMD_REGION: usize = 10;
@@ -48,6 +51,8 @@ pub const CMD_FOLDER: usize = 12;
 pub const CMD_OPEN: usize = 13;
 pub const CMD_QUIT: usize = 14;
 pub const CMD_SETTINGS: usize = 15;
+pub const CMD_GIF: usize = 16;
+pub const CMD_HISTORY: usize = 17;
 const ID_SEND_LAST: usize = 20;
 pub const CMD_SEND_FILE: usize = 23;
 pub const CMD_UPLOAD_PAGE: usize = 24;
@@ -121,7 +126,7 @@ fn main() {
         let first_run = Config::load().is_none();
         let config = Config::load().unwrap_or_default();
         config.save();
-        hotkeys::set(config.hk_region, config.hk_full);
+        hotkeys::set(config.hotkeys());
         config::set_current(config.clone());
         log::line(&format!(
             "Démarrage v{} ; zone={} ; écran={} ; Outil Capture Windows sur Impr. écran={}",
@@ -318,12 +323,26 @@ unsafe fn show_balloon(hwnd: HWND, title: &str, text: &str, icon: u32) {
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
-unsafe fn do_capture(hwnd: HWND, region: bool) {
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode {
+    Region,
+    Full,
+    Window,
+}
+
+unsafe fn do_capture(hwnd: HWND, mode: Mode) {
+    let region = mode == Mode::Region;
     if BUSY.with(|b| b.replace(true)) {
         return;
     }
     let c = cfg();
-    log::line(if region { "Capture zone demandée" } else { "Capture écran entier demandée" });
+    // Fenêtre active : mémorisée avant que quoi que ce soit ne change le focus.
+    let window_rect = if mode == Mode::Window { foreground_rect() } else { None };
+    log::line(match mode {
+        Mode::Region => "Capture zone demandée",
+        Mode::Full => "Capture écran entier demandée",
+        Mode::Window => "Capture fenêtre active demandée",
+    });
     let t0 = std::time::Instant::now();
     let grabbed = capture::grab_virtual_screen(c.cursor, c.hide_icons);
     log::line(&format!(
@@ -332,8 +351,20 @@ unsafe fn do_capture(hwnd: HWND, region: bool) {
         grabbed.as_ref().map(|i| format!("{}x{}", i.w, i.h)).unwrap_or_else(|| "ÉCHEC".into())
     ));
     if let Some(full) = grabbed {
-        let img = if region { overlay::select_region(&full, c.annotate) } else { Some(full) };
-        if img.is_none() {
+        let img = match mode {
+            Mode::Region => overlay::select_region(&full, c.annotate),
+            Mode::Full => Some(full),
+            Mode::Window => match window_rect {
+                Some(r) => Some(full.crop(r.left - full.x, r.top - full.y, r.right - r.left, r.bottom - r.top)),
+                None => Some(full),
+            },
+        };
+        if let Some(col) = overlay::take_picked_color() {
+            let hex = format!("#{col:06X}");
+            output::copy_text(hwnd, &hex);
+            notify(hwnd, "Couleur copiée", &hex, None);
+            log::line(&format!("Couleur copiée {hex}"));
+        } else if img.is_none() {
             log::line("Sélection annulée");
         }
         if let Some(img) = img.filter(|i| i.w > 0 && i.h > 0) {
@@ -357,6 +388,12 @@ unsafe fn do_capture(hwnd: HWND, region: bool) {
                 };
                 notify(hwnd, "Capture copiée", &text, opens);
             }
+            let kind = match mode {
+                Mode::Region => "Zone",
+                Mode::Full => "Écran",
+                Mode::Window => "Fenêtre",
+            };
+            history::add(kind, &d.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), "");
             if let Some(png) = d.data {
                 if c.auto_upload && c.image_dest != Dest::None {
                     start_upload(hwnd, c.image_dest.clone(), Kind::Image, d.name.clone(), png.clone(), false);
@@ -366,6 +403,81 @@ unsafe fn do_capture(hwnd: HWND, region: bool) {
         }
     }
     BUSY.with(|b| b.set(false));
+    trim_memory();
+    let _ = region;
+}
+
+/// Rectangle visible de la fenêtre au premier plan (sans l'ombre de Windows).
+unsafe fn foreground_rect() -> Option<RECT> {
+    use windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute;
+    let w = GetForegroundWindow();
+    if w.is_null() || w == GetDesktopWindow() || w == GetShellWindow() {
+        return None;
+    }
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    if DwmGetWindowAttribute(w, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, &mut r as *mut RECT as _, std::mem::size_of::<RECT>() as u32) != 0 {
+        GetWindowRect(w, &mut r);
+    }
+    (r.right > r.left && r.bottom > r.top).then_some(r)
+}
+
+/// Raccourci GIF : sélection d'une zone puis enregistrement ; un second appui l'arrête.
+unsafe fn toggle_gif(hwnd: HWND) {
+    if recorder::is_running() {
+        recorder::stop();
+        return;
+    }
+    if BUSY.with(|b| b.replace(true)) {
+        return;
+    }
+    let rect = capture::grab_virtual_screen(false, false).and_then(|full| overlay::select_rect(&full));
+    BUSY.with(|b| b.set(false));
+    trim_memory();
+    if let Some(r) = rect {
+        log::line(&format!("GIF : enregistrement de {}x{}", r.right - r.left, r.bottom - r.top));
+        recorder::start(hwnd, r);
+        notify_always_info(
+            "Enregistrement du GIF…",
+            &format!("Appuie à nouveau sur {} pour arrêter (30 s maximum).", config::hotkey_text(cfg().hk_gif)),
+        );
+        ui::refresh();
+    }
+}
+
+/// Fin du GIF : enregistrement, presse-papiers (fichier), envoi éventuel.
+unsafe fn gif_done(hwnd: HWND, r: Result<(Vec<u8>, f32), String>) {
+    recorder::hide_frame();
+    ui::refresh();
+    let c = cfg();
+    match r {
+        Ok((data, secs)) => {
+            let name = format!("{}.gif", output::file_name().replacen("Capture", "GIF", 1));
+            let dir = if c.save { std::path::PathBuf::from(&c.folder) } else { std::env::temp_dir().join("ScreenApp") };
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(&name);
+            if std::fs::write(&path, &data).is_err() {
+                notify_always(hwnd, "GIF non enregistré", "Impossible d'écrire le fichier.");
+                return;
+            }
+            if c.sound {
+                play_shutter();
+            }
+            output::copy_file(hwnd, &path);
+            let size = data.len() as f32 / 1_048_576.0;
+            log::line(&format!("GIF prêt : {} ({:.1} s, {:.1} Mo)", path.display(), secs, size));
+            history::add("GIF", &path.to_string_lossy(), "");
+            notify(
+                hwnd,
+                "GIF prêt",
+                &format!("{secs:.1} s · {size:.1} Mo. Copié : colle-le avec Ctrl+V.\nCliquer pour l'ouvrir."),
+                Some(path.to_string_lossy().into_owned()),
+            );
+            if c.auto_upload && c.image_dest != Dest::None {
+                start_upload(hwnd, c.image_dest.clone(), Kind::Image, name, data, false);
+            }
+        }
+        Err(e) => notify_always(hwnd, "GIF raté", &e),
+    }
     trim_memory();
 }
 
@@ -392,7 +504,7 @@ fn start_upload(hwnd: HWND, dest: Dest, kind: Kind, name: String, data: Vec<u8>,
     log::line(&format!("Envoi de {name} vers {}", dest.name()));
     std::thread::spawn(move || {
         let result = upload::send(&dest, kind, &name, &data, &imgur);
-        let boxed = Box::into_raw(Box::new(UploadDone { result, test }));
+        let boxed = Box::into_raw(Box::new(UploadDone { result, test, name }));
         unsafe {
             if PostMessageW(h as HWND, WM_UPLOAD_DONE, 0, boxed as LPARAM) == 0 {
                 drop(Box::from_raw(boxed));
@@ -568,9 +680,12 @@ unsafe fn show_menu(hwnd: HWND) {
     let menu = CreatePopupMenu();
     add(menu, CMD_REGION, &format!("Capturer une zone\t{}", config::hotkey_text(c.hk_region)), 0);
     add(menu, CMD_FULL, &format!("Capturer l'écran entier\t{}", config::hotkey_text(c.hk_full)), 0);
+    let gif_label = if recorder::is_running() { "Arrêter le GIF".to_string() } else { format!("Enregistrer un GIF\t{}", config::hotkey_text(c.hk_gif)) };
+    add(menu, CMD_GIF, &gif_label, 0);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_POPUP, send as usize, wide("Envoyer vers…").as_ptr());
     add(menu, CMD_FOLDER, "Ouvrir le dossier des captures", if c.save { 0 } else { MF_GRAYED });
+    add(menu, CMD_HISTORY, "Historique…", 0);
     add(menu, CMD_OPEN, "Ouvrir ScreenApp", 0);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     add(menu, CMD_QUIT, "Quitter", 0);
@@ -590,8 +705,10 @@ unsafe fn show_menu(hwnd: HWND) {
 unsafe fn on_command(hwnd: HWND, id: usize) {
     let c = cfg();
     match id {
-        CMD_REGION => do_capture(hwnd, true),
-        CMD_FULL => do_capture(hwnd, false),
+        CMD_REGION => do_capture(hwnd, Mode::Region),
+        CMD_FULL => do_capture(hwnd, Mode::Full),
+        CMD_GIF => toggle_gif(hwnd),
+        CMD_HISTORY => ui::open(hwnd, Some(ui::Page::History)),
         CMD_FOLDER => {
             let _ = std::fs::create_dir_all(&c.folder);
             open_path(&c.folder);
@@ -614,10 +731,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         hotkeys::WM_HOTKEY_HIT => {
             log::line(&format!("Raccourci {} reçu ({})", wp, if lp == 1 { "relâchement" } else { "appui" }));
             match wp {
-                1 => do_capture(hwnd, true),
-                2 => do_capture(hwnd, false),
+                1 => do_capture(hwnd, Mode::Region),
+                2 => do_capture(hwnd, Mode::Full),
+                3 => toggle_gif(hwnd),
+                4 => do_capture(hwnd, Mode::Window),
                 _ => {}
             }
+            0
+        }
+        recorder::WM_GIF_DONE => {
+            let r = *Box::from_raw(lp as *mut Result<(Vec<u8>, f32), String>);
+            gif_done(hwnd, r);
             0
         }
         update::WM_UPDATE_STATUS => {
@@ -638,6 +762,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             match &done.result {
                 Ok(link) => {
                     log::line(&format!("Envoi réussi : {link}"));
+                    if !done.test {
+                        history::set_link(&done.name, link);
+                    }
                     output::copy_text(hwnd, link);
                     notify(hwnd, "Lien copié", &format!("{link}\nCliquer pour l'ouvrir."), Some(link.clone()));
                 }
@@ -666,7 +793,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_COMMAND => {
             let id = wp & 0xFFFF;
-            if lp == 1 && (id == CMD_REGION || id == CMD_FULL) {
+            if lp == 1 && (id == CMD_REGION || id == CMD_FULL || id == CMD_GIF) {
                 // Lancée depuis la fenêtre : on attend qu'elle ait disparu de l'écran.
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 on_command(hwnd, id);

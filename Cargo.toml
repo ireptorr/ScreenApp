@@ -1,6 +1,6 @@
 [package]
 name = "screenapp"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Outil de capture d'écran ultra léger pour Windows"
 build = "build.rs"
@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 png = { version = "0.18", default-features = false }
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
+gif = "0.14"
 
 [dependencies.windows]
 version = "0.58"

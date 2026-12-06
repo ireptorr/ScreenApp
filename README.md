@@ -2,7 +2,7 @@
 
 Outil de capture d'écran ultra léger pour Windows 10/11, inspiré de ShareX mais volontairement minimal.
 
-- Un `.exe` d'environ 510 Ko et un installateur de 440 Ko (par utilisateur, sans droits admin).
+- Un `.exe` d'environ 700 Ko et un installateur de 540 Ko (par utilisateur, sans droits admin).
 - Rust + API Windows natives (Win32, Direct2D, DXGI, WinHTTP), sans framework graphique.
 - La fenêtre de l'app n'existe que lorsqu'elle est ouverte : fermée, ScreenApp reste dans la zone de notification avec quelques Mo de RAM.
 - Rien à l'écran : juste une icône dans la zone de notification. 0 % de CPU au repos.
@@ -12,11 +12,11 @@ Outil de capture d'écran ultra léger pour Windows 10/11, inspiré de ShareX ma
 Lance `ScreenApp-Setup-x.y.z.exe` : l'app s'installe dans `%LOCALAPPDATA%\Programs\ScreenApp`, avec un raccourci dans le Menu Démarrer (et sur le Bureau si coché), le lancement au démarrage en option, et une désinstallation dans *Paramètres > Applications*.
 Les réglages vivent dans `%APPDATA%\ScreenApp\config.ini` et survivent aux mises à jour. Le journal de diagnostic est dans le même dossier (`screenapp.log`).
 
-Construire l'installateur (Linux) : `sudo apt install nsis`, puis `cd installer && makensis -DVERSION=0.3.0 screenapp.nsi` (résultat dans `dist/`).
+Construire l'installateur (Linux) : `sudo apt install nsis`, puis `cd installer && makensis -DVERSION=0.5.0 screenapp.nsi` (résultat dans `dist/`).
 
 ## Fenêtre de l'app
 
-Menu latéral : Accueil (captures en un clic), Capture (enregistrer sur le PC ou presse-papiers seul, dossier, outils de dessin, notifications, démarrage), Raccourcis (clique puis appuie sur la touche voulue), Envoi en ligne, À propos.
+Menu latéral : Accueil (captures en un clic), Capture (enregistrer sur le PC ou presse-papiers seul, dossier, outils de dessin, notifications, démarrage), Raccourcis (clique puis appuie sur la touche voulue), Envoi en ligne, Historique (dernières captures et liens), À propos.
 Fermer la fenêtre (croix) laisse ScreenApp active dans la zone de notification ; un clic sur l'icône la rouvre.
 
 ## Utilisation
@@ -26,6 +26,9 @@ Fermer la fenêtre (croix) laisse ScreenApp active dans la zone de notification 
 | Capturer une zone (copiée dès la sélection) | `Impr. écran` |
 | Dessiner avant de valider | maintenir `Maj` en relâchant la souris |
 | Capturer l'écran entier (tous les moniteurs) | `Ctrl` + `Impr. écran` |
+| Capturer la fenêtre active | `Alt` + `Impr. écran` |
+| GIF animé : choisir une zone, puis appuyer de nouveau pour arrêter (30 s max) | `Maj` + `Impr. écran` |
+| Copier la couleur sous le curseur (loupe pendant la sélection) | `C` |
 | Annuler | `Échap` ou clic droit |
 
 ### Outils de dessin (Maj en relâchant, ou réglage « Toujours ouvrir le dessin »)
