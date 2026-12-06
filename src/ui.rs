@@ -968,7 +968,7 @@ unsafe fn draw_upload(
     p.fill(t, R_CARD, if hov { CARD_HOVER } else { CARD });
     p.stroke(t, R_CARD, STROKE, 1.0);
     p.left("Envoyer chaque capture automatiquement", &p.f.body_bold, R::new(t.x + 18.0, t.y + 8.0, t.w - 100.0, 20.0), TEXT);
-    p.left("La capture part vers la destination « Images » et le lien remplace l'image dans le presse-papiers.", &p.f.small, R::new(t.x + 18.0, t.y + 28.0, t.w - 100.0, 20.0), MUTED);
+    p.left("Vers la destination « Images », le lien remplace l'image copiée.", &p.f.small, R::new(t.x + 18.0, t.y + 28.0, t.w - 100.0, 20.0), MUTED);
     p.toggle(R::new(t.x + t.w - 76.0, t.y, 60.0, t.h), c.auto_upload, Act::ToggleAutoUpload);
     p.hits.insert(0, (t, Act::ToggleAutoUpload));
     y += 56.0 + 14.0;
@@ -1599,8 +1599,11 @@ pub fn shots(main: HWND, dir: &std::path::Path) {
             open(main, Some(page));
             let Some(h) = with(|u| u.hwnd) else { return };
             SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetCursorPos(0, 0);
+            pump(100);
+            with(|u| u.hover = None);
             InvalidateRect(h, null(), 0);
-            pump(700);
+            pump(600);
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(h, &mut rc);
             let mut pt = POINT { x: 0, y: 0 };
