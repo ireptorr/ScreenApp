@@ -232,7 +232,6 @@ static TABLE: &[(&str, &str)] = &[
     ("Échap", "Esc"),
     ("Espace", "Space"),
     ("Entrée", "Enter"),
-    ("Gofile (garde le nom)", "Gofile (keeps the name)"),
     ("Litterbox (72 h)", "Litterbox (72 h)"),
     ("Envoyer avec ScreenApp", "Upload with ScreenApp"),
     ("Destination habituelle", "Usual destination"),
@@ -255,4 +254,9 @@ static TABLE: &[(&str, &str)] = &[
     ("Dossier (un sous-dossier par mois)", "Folder (one subfolder per month)"),
     ("Imgur (aperçu sur Discord)", "Imgur (Discord preview)"),
     ("Facultatif : ScreenApp a déjà le sien. Mets le tien seulement si Imgur refuse tes envois (quota). Si Imgur est indisponible, l'image part sur Catbox.", "Optional: ScreenApp has its own. Add yours only if Imgur rejects your uploads (quota). If Imgur is unavailable, the image goes to Catbox."),
+    ("Clé API ImgBB", "ImgBB API key"),
+    ("Créer une clé", "Get a key"),
+    ("Colle ici ta clé API", "Paste your API key here"),
+    ("ImgBB (clé gratuite, aperçu Discord)", "ImgBB (free key, Discord preview)"),
+    ("Gratuit : crée un compte sur imgbb.com, puis « Get API key » sur la page qui s'ouvre, et colle la clé ici. Tes images restent dans ton compte et s'affichent en aperçu sur Discord. Si ImgBB refuse un envoi, l'image part sur Catbox.", "Free: create an account on imgbb.com, click “Get API key” on the page that opens and paste the key here. Your images stay in your account and show a preview on Discord. If ImgBB rejects an upload, the image goes to Catbox."),
 ];

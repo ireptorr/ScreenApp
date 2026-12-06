@@ -686,7 +686,7 @@ pub fn trim_memory() {
 /// Envoi en arrière-plan ; le résultat revient par WM_UPLOAD_DONE.
 fn start_upload(hwnd: HWND, dest: Dest, kind: Kind, name: String, data: Vec<u8>, test: bool) {
     let h = hwnd as isize;
-    let imgur = cfg().imgur_id;
+    let imgur = cfg().key_for(&dest);
     log::line(&format!("Envoi de {name} vers {}", dest.name()));
     UPLOAD_NAME.with(|n| *n.borrow_mut() = format!("{name} → {}", dest.name()));
     std::thread::spawn(move || {

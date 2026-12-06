@@ -20,6 +20,7 @@ pub enum Kind {
 pub enum Dest {
     None,
     Imgur,
+    Imgbb,
     Catbox,
     Litterbox,
     PasteRs,
@@ -33,6 +34,7 @@ impl Dest {
         match self {
             Dest::None => "none".into(),
             Dest::Imgur => "imgur".into(),
+            Dest::Imgbb => "imgbb".into(),
             Dest::Catbox => "catbox".into(),
             Dest::Litterbox => "litterbox".into(),
             Dest::PasteRs => "pasters".into(),
@@ -44,6 +46,7 @@ impl Dest {
     pub fn from_key(k: &str) -> Dest {
         match k {
             "imgur" => Dest::Imgur,
+            "imgbb" => Dest::Imgbb,
             "catbox" => Dest::Catbox,
             "litterbox" => Dest::Litterbox,
             "pasters" => Dest::PasteRs,
@@ -59,18 +62,19 @@ impl Dest {
         match self {
             Dest::None => "Aucun".into(),
             Dest::Imgur => "Imgur".into(),
+            Dest::Imgbb => "ImgBB".into(),
             Dest::Catbox => "Catbox".into(),
             Dest::Litterbox => "Litterbox (72 h)".into(),
             Dest::PasteRs => "paste.rs".into(),
             Dest::Dpaste => "dpaste.com".into(),
-            Dest::Gofile => "Gofile (garde le nom)".into(),
+            Dest::Gofile => "Gofile".into(),
             Dest::Custom(n) => n.clone(),
         }
     }
     /// Destinations intégrées possibles pour un type.
     pub fn builtins(kind: Kind) -> Vec<Dest> {
         match kind {
-            Kind::Image => vec![Dest::None, Dest::Catbox, Dest::Litterbox, Dest::Imgur],
+            Kind::Image => vec![Dest::None, Dest::Catbox, Dest::Litterbox, Dest::Imgbb, Dest::Imgur],
             Kind::File => vec![Dest::Gofile, Dest::Catbox, Dest::Litterbox],
             Kind::Text => vec![Dest::Dpaste, Dest::PasteRs, Dest::Catbox],
         }
@@ -286,13 +290,25 @@ fn urlencode(s: &str) -> String {
 /// Client ID Imgur de ScreenApp (envois anonymes, non listés), utilisé quand l'utilisateur n'a pas mis le sien.
 /// Un Client ID n'est pas un secret : il identifie l'app, comme dans ShareX.
 pub const BUILTIN_IMGUR_ID: &str = "";
+/// Clé ImgBB de l'app, utilisée quand l'utilisateur n'a pas mis la sienne (vide : chacun met sa clé).
+pub const BUILTIN_IMGBB_KEY: &str = "";
+
+/// Clé intégrée de l'app pour cet hébergeur, s'il en a une.
+pub fn builtin_key(dest: &Dest) -> &'static str {
+    match dest {
+        Dest::Imgur => BUILTIN_IMGUR_ID,
+        Dest::Imgbb => BUILTIN_IMGBB_KEY,
+        _ => "",
+    }
+}
 
 /// Envoi ; si Imgur refuse ou est injoignable (pays bloqué, quota), l'image part sur Catbox.
-pub fn send(dest: &Dest, kind: Kind, file_name: &str, data: &[u8], imgur_id: &str) -> Result<String, String> {
-    let id = if imgur_id.is_empty() { BUILTIN_IMGUR_ID } else { imgur_id };
+/// `user_key` : Client ID Imgur ou clé ImgBB de l'utilisateur (vide : celle de l'app).
+pub fn send(dest: &Dest, kind: Kind, file_name: &str, data: &[u8], user_key: &str) -> Result<String, String> {
+    let id = if user_key.is_empty() { builtin_key(dest) } else { user_key };
     match send_to(dest, kind, file_name, data, id) {
-        Err(e) if *dest == Dest::Imgur && kind == Kind::Image => {
-            crate::log::line(&format!("Imgur indisponible ({e}), envoi sur Catbox"));
+        Err(e) if matches!(dest, Dest::Imgur | Dest::Imgbb) && kind == Kind::Image && !id.is_empty() => {
+            crate::log::line(&format!("{} indisponible ({e}), envoi sur Catbox", dest.name()));
             send_to(&Dest::Catbox, kind, file_name, data, id).map_err(|e2| format!("{e} Catbox : {e2}"))
         }
         r => r,
@@ -350,6 +366,19 @@ fn send_to(dest: &Dest, kind: Kind, file_name: &str, data: &[u8], imgur_id: &str
                 body.as_bytes(),
             )?;
             ok_link(st, body, "dpaste.com")
+        }
+        Dest::Imgbb => {
+            if imgur_id.is_empty() {
+                return Err("ImgBB demande une clé API gratuite (onglet Envoi en ligne).".into());
+            }
+            let (h, b) = multipart(&[], Some(("image", file_name, data)));
+            let url = format!("https://api.imgbb.com/1/upload?key={imgur_id}");
+            let (st, body) = request("POST", &url, &h, &b)?;
+            let link = json::parse(&String::from_utf8_lossy(&body)).and_then(|j| j.path("data.url").and_then(|l| l.str().map(String::from)));
+            match (st, link) {
+                (200, Some(l)) => Ok(l),
+                _ => Err(format!("ImgBB a refusé l'envoi (code {st}). Vérifie ta clé.")),
+            }
         }
         Dest::Imgur => {
             if imgur_id.is_empty() {

@@ -1474,25 +1474,22 @@ unsafe fn draw_upload(
     y += 56.0 + 14.0;
 
     let mut edit = None;
-    if [&c.image_dest, &c.file_dest, &c.text_dest].iter().any(|d| **d == Dest::Imgur) {
-        let builtin = !crate::upload::BUILTIN_IMGUR_ID.is_empty();
-        p.left("Client ID Imgur", &p.f.body_bold, R::new(r.x, y, 130.0, 34.0), P().text);
+    if matches!(c.image_dest, Dest::Imgur | Dest::Imgbb) {
+        let imgbb = c.image_dest == Dest::Imgbb;
+        let label = if imgbb { "Clé API ImgBB" } else { "Client ID Imgur" };
+        p.left(label, &p.f.body_bold, R::new(r.x, y, 130.0, 34.0), P().text);
         let field = R::new(r.x + 130.0, y, r.w - 130.0 - 160.0, 34.0);
         p.fill(field, R_CTRL, P().field);
         p.stroke(field, R_CTRL, P().stroke, 1.0);
         edit = Some(field.inset(12.0, 8.0));
-        p.button(R::new(r.x + r.w - 150.0, y, 150.0, 34.0), "Créer un Client ID", Some(IC_LINK), false, Act::ImgurHelp);
+        p.button(R::new(r.x + r.w - 150.0, y, 150.0, 34.0), if imgbb { "Créer une clé" } else { "Créer un Client ID" }, Some(IC_LINK), false, Act::ImgurHelp);
         y += 40.0;
-        p.left(
-            if builtin {
-                "Facultatif : ScreenApp a déjà le sien. Mets le tien seulement si Imgur refuse tes envois (quota). Si Imgur est indisponible, l'image part sur Catbox."
-            } else {
-                "Sur la page Imgur : connecte-toi, donne un nom (ex. ScreenApp), choisis « Anonymous usage without user authorization », mets https://imgur.com en callback et ton e-mail, valide, puis colle ici le Client ID affiché."
-            },
-            &p.f.small,
-            R::new(r.x, y, r.w, 34.0),
-            P().muted,
-        );
+        let help = if imgbb {
+            "Gratuit : crée un compte sur imgbb.com, puis « Get API key » sur la page qui s'ouvre, et colle la clé ici. Tes images restent dans ton compte et s'affichent en aperçu sur Discord. Si ImgBB refuse un envoi, l'image part sur Catbox."
+        } else {
+            "Sur la page Imgur : connecte-toi, donne un nom (ex. ScreenApp), choisis « Anonymous usage without user authorization », mets https://imgur.com en callback et ton e-mail, valide, puis colle ici le Client ID affiché."
+        };
+        p.left(help, &p.f.small, R::new(r.x, y, r.w, 34.0), P().muted);
         y += 40.0;
     }
 
@@ -1687,13 +1684,17 @@ unsafe fn sync_edit() {
                 let e = CreateWindowExW(
                     0,
                     wide("EDIT").as_ptr(),
-                    wide(&config::get().imgur_id).as_ptr(),
+                    wide(&{
+                        let c = config::get();
+                        c.key_for(&c.image_dest)
+                    })
+                    .as_ptr(),
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
                     x, y, wdt, h,
                     hwnd, 900 as _, GetModuleHandleW(null()), null(),
                 );
                 SendMessageW(e, WM_SETFONT, font as usize, 1);
-                SendMessageW(e, 0x1501 /* EM_SETCUEBANNER */, 1, wide(&crate::i18n::tr("Colle ici ton Client ID")).as_ptr() as isize);
+                SendMessageW(e, 0x1501 /* EM_SETCUEBANNER */, 1, wide(&crate::i18n::tr(if config::get().image_dest == Dest::Imgbb { "Colle ici ta clé API" } else { "Colle ici ton Client ID" })).as_ptr() as isize);
                 with(|u| {
                     u.edit = e;
                     u.edit_font = font;
@@ -1887,7 +1888,13 @@ unsafe fn act(a: Act) {
                 c.hk_window = d.hk_window;
             });
         }
-        Act::ImgurHelp => crate::open_url("https://imgur.com/signin?redirect=https%3A%2F%2Fapi.imgur.com%2Foauth2%2Faddclient"),
+        Act::ImgurHelp => {
+            if config::get().image_dest == Dest::Imgbb {
+                crate::open_url("https://api.imgbb.com/");
+            } else {
+                crate::open_url("https://imgur.com/signin?redirect=https%3A%2F%2Fapi.imgur.com%2Foauth2%2Faddclient");
+            }
+        }
         Act::PickDest(i) => pick_dest(hwnd, i),
         Act::MenuPick(n) => menu_pick(hwnd, n as usize),
         Act::MenuClose => {
@@ -1987,6 +1994,7 @@ unsafe fn pick_dest(hwnd: HWND, i: u8) {
             let label = match d {
                 Dest::None => "Aucun (pas d'envoi)".to_string(),
                 Dest::Litterbox => "Litterbox (supprimé après 72 h)".to_string(),
+                Dest::Imgbb => "ImgBB (clé gratuite, aperçu Discord)".to_string(),
                 Dest::Imgur if crate::upload::BUILTIN_IMGUR_ID.is_empty() => "Imgur (Client ID requis)".to_string(),
                 Dest::Imgur => "Imgur (aperçu sur Discord)".to_string(),
                 Dest::Custom(name) => format!("{name} (personnalisé)"),
@@ -2279,7 +2287,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 GetWindowTextW(e, buf.as_mut_ptr(), buf.len() as i32);
                 let id = String::from_utf16_lossy(&buf[..n as usize]).trim().to_string();
                 let mut c = config::get();
-                c.imgur_id = id;
+                if c.image_dest == Dest::Imgbb {
+                    c.imgbb_key = id;
+                } else {
+                    c.imgur_id = id;
+                }
                 c.save();
                 config::set_current(c);
             }

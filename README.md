@@ -1,98 +1,108 @@
-# ScreenApp
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="ScreenApp: capture, annotate and share in one keystroke" width="100%">
+</p>
 
-Outil de capture d'écran ultra léger pour Windows 10/11, inspiré de ShareX mais volontairement minimal.
+<p align="center">
+  <a href="https://github.com/ireptorr/ScreenApp/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/ireptorr/ScreenApp?style=flat-square&label=release&color=FCA942&labelColor=191714"></a>
+  <a href="https://github.com/ireptorr/ScreenApp/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/ireptorr/ScreenApp/total?style=flat-square&color=FCA942&labelColor=191714"></a>
+  <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-F1EEEA?style=flat-square&labelColor=191714">
+  <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-F1EEEA?style=flat-square&labelColor=191714">
+</p>
 
-- Un `.exe` d'environ 700 Ko et un installateur de 540 Ko (par utilisateur, sans droits admin).
-- Rust + API Windows natives (Win32, Direct2D, DXGI, WinHTTP), sans framework graphique.
-- La fenêtre de l'app n'existe que lorsqu'elle est ouverte : fermée, ScreenApp reste dans la zone de notification avec quelques Mo de RAM.
-- Rien à l'écran : juste une icône dans la zone de notification. 0 % de CPU au repos.
+<p align="center">
+  <b>English</b> · <a href="README.fr.md">Français</a>
+</p>
 
-<p align="center"><img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/accueil.png" width="720"></p>
+<p align="center">
+  <a href="https://github.com/ireptorr/ScreenApp/releases/latest"><b>Download for Windows</b></a>
+</p>
 
-## Installation
+---
 
-Lance `ScreenApp-Setup-x.y.z.exe` : l'app s'installe dans `%LOCALAPPDATA%\Programs\ScreenApp`, avec un raccourci dans le Menu Démarrer (et sur le Bureau si coché), le lancement au démarrage en option, et une désinstallation dans *Paramètres > Applications*.
-Les réglages vivent dans `%APPDATA%\ScreenApp\config.ini` et survivent aux mises à jour. Le journal de diagnostic est dans le même dossier (`screenapp.log`).
+ScreenApp is a screenshot tool for Windows that stays out of your way. Press a key, draw on the screen, select an area: the capture is copied, saved and, if you want, uploaded with the link in your clipboard. The whole app is a single executable under 1 MB that idles at 0 % CPU in the notification area.
 
-Construire l'installateur (Linux) : `sudo apt install nsis`, puis `cd installer && makensis -DVERSION=0.5.1 screenapp.nsi` (résultat dans `dist/`).
+<p align="center">
+  <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/accueil.png" alt="ScreenApp home screen" width="760">
+</p>
 
-## Fenêtre de l'app
+## Features
 
-Menu latéral : Accueil (captures en un clic), Capture (enregistrer sur le PC ou presse-papiers seul, dossier, outils de dessin, notifications, démarrage), Raccourcis (clique puis appuie sur la touche voulue), Envoi en ligne, Historique (dernières captures et liens), À propos.
-Fermer la fenêtre (croix) laisse ScreenApp active dans la zone de notification ; un clic gauche sur l'icône lance une capture de zone, le clic droit > Ouvrir ScreenApp rouvre la fenêtre.
+**Capture**
+- Area, full screen (all monitors) or active window, each with its own shortcut.
+- The drawing toolbar appears as soon as you press the key: annotate first, then select the area to capture.
+- Animated GIF recording of any area.
+- Works over games: frames are read straight from the GPU (DXGI), so fullscreen DirectX, Vulkan and OpenGL games don't come out black.
+- Magnifier with the pixel color under the cursor, and `C` copies it.
 
-## Utilisation
+**Annotate**
+- Rectangle, arrow, pen, text, highlighter and blur.
+- Built-in color palette with recent colors, a hue/saturation picker, hex input and an eyedropper.
+- Undo with `Ctrl+Z`, size with the mouse wheel.
 
-| Action | Par défaut |
+**Share**
+- Automatic upload after each capture, link copied to the clipboard.
+- Images: Catbox, Litterbox (deleted after 72 h), ImgBB with your free key (Discord previews), Imgur. Files: Gofile, which keeps the file name. Text: dpaste.com.
+- Your own hosts via ShareX-compatible `.sxcu` files.
+- Right-click any file in Explorer and pick **Send with ScreenApp**.
+- Upload progress right in the tray icon, one notification at the end with a preview.
+- Anonymous uploads are link-only: they never appear in any public listing.
+
+**Everything else**
+- History with thumbnails, a built-in viewer with zoom and editing.
+- Captures saved in monthly folders (`Captures\12-2026\`…), as PNG, JPG or BMP.
+- Every shortcut can be remapped, including `Print Screen`, which ScreenApp takes over from Windows.
+- English and French, dark and light themes, following Windows by default.
+- One-click updates from the app.
+
+## Screenshots
+
+<p align="center">
+  <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/capture.png" alt="Capture settings" width="760">
+</p>
+<p align="center">
+  <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/raccourcis.png" alt="Keyboard shortcuts" width="760">
+</p>
+<p align="center">
+  <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/envoi.png" alt="Upload settings" width="760">
+</p>
+
+## Install
+
+1. Download **ScreenApp-Setup-x.y.z.exe** from the [latest release](https://github.com/ireptorr/ScreenApp/releases/latest).
+2. Run it. No administrator rights needed: ScreenApp installs for your user only, in `%LOCALAPPDATA%\Programs\ScreenApp`.
+3. A short guided tour shows you around, then ScreenApp sits in the notification area.
+
+To uninstall, use *Settings > Apps* like any other app. Settings, history and the log live in `%APPDATA%\ScreenApp`.
+
+## Default shortcuts
+
+| Action | Keys |
 |---|---|
-| Capturer une zone (copiée dès la sélection) | `Impr. écran` |
-| Dessiner (barre d'outils affichée dès l'appui) | `1` à `6`, puis `S` pour revenir à la sélection |
-| Capturer tout l'écran avec les dessins | `Entrée` |
-| Capturer l'écran entier (tous les moniteurs) | `Ctrl` + `Impr. écran` |
-| Capturer la fenêtre active | `Alt` + `Impr. écran` |
-| GIF animé : choisir une zone, puis appuyer de nouveau pour arrêter (30 s max) | `Maj` + `Impr. écran` |
-| Copier la couleur sous le curseur (loupe pendant la sélection) | `C` |
-| Annuler | `Échap` ou clic droit |
+| Capture an area | <kbd>Print Screen</kbd> |
+| Capture the full screen | <kbd>Ctrl</kbd> + <kbd>Print Screen</kbd> |
+| Capture the active window | <kbd>Alt</kbd> + <kbd>Print Screen</kbd> |
+| Record a GIF (press again to stop) | <kbd>Shift</kbd> + <kbd>Print Screen</kbd> |
+| Drawing tools | <kbd>1</kbd> to <kbd>6</kbd>, <kbd>S</kbd> to go back to selecting |
+| Capture the whole screen with your drawings | <kbd>Enter</kbd> |
+| Cancel | <kbd>Esc</kbd>, right-click, or the shortcut again |
 
-### Outils de dessin (Maj en relâchant, ou réglage « Toujours ouvrir le dessin »)
+A left click on the tray icon also starts an area capture. Right-click it for everything else.
 
-| Outil | Touche |
-|---|---|
-| Rectangle, flèche, crayon, texte, surligneur, flou | `1` à `6` |
-| Changer de couleur | `C` |
-| Épaisseur / taille | molette |
-| Annuler le dernier trait | `Ctrl+Z` |
-| Valider | `Entrée`, `Ctrl+C`, double-clic ou ✓ |
-| Revenir à la sélection | clic droit |
+## Good to know
 
-Chaque capture est copiée dans le presse-papiers, puis enregistrée (PNG, JPG ou BMP) et/ou envoyée selon les réglages. Options : son, curseur visible, icônes du bureau masquées.
+- A game running **as administrator** won't pass its keys to a normal app: run ScreenApp as administrator too.
+- Old **exclusive fullscreen** games (mostly DirectX 9) may minimize when the area selection opens. The image is already frozen, so the capture still works, and full-screen capture never steals focus.
+- **Protected content** (streaming services, some anti-cheats) stays black. That is enforced by Windows and the publisher.
 
-### Hébergeurs
+## Build from source
 
-Une destination par type (images, fichiers et vidéos, texte), un bouton **Tester** pour chacune, et l'import d'hébergeurs personnalisés au format **.sxcu** (le format de config que la plupart des hébergeurs fournissent pour ShareX) : bouton ou glisser-déposer dans la fenêtre. Fichiers stockés dans `%APPDATA%\\ScreenApp\\uploaders`.
-
-### Publier une version
-
-Monter la version (Cargo.toml, res/screenapp.rc, res/screenapp.manifest, installer/screenapp.nsi), écrire `docs/releases/vX.Y.Z.md`, pousser sur `main`. L'action *Release* crée le tag et la release avec les notes, les captures de l'app et l'installateur. L'app la propose ensuite via son bouton Mise à jour.
-
-### Clic droit sur un fichier dans l'Explorateur
-
-« Envoyer avec ScreenApp » envoie le fichier vers la destination choisie dans l'app pour son type (image, texte ou fichier), et copie le lien. Sous Windows 11 : « Afficher plus d'options ».
-
-### Envoyer vers… (clic droit sur l'icône)
-
-- Dernière capture → Imgur (si un Client ID est réglé), Catbox, Litterbox (72 h)
-- Un fichier ou une vidéo → Catbox (200 Mo max) ou Litterbox (1 Go max, 72 h)
-- Texte du presse-papiers → paste.rs
-
-Le lien est copié dans le presse-papiers à la fin de l'envoi.
-
-Imgur demande un *Client ID* gratuit : https://api.imgur.com/oauth2/addclient (autorisation anonyme, sans callback).
-
-## Capture par-dessus les jeux
-
-- L'image est lue par **DXGI Desktop Duplication**, directement à la sortie du GPU : les jeux DirectX/Vulkan/OpenGL en plein écran ou en fenêtré ne donnent plus d'écran noir. GDI ne sert que de secours.
-- Les raccourcis passent par un **hook clavier bas niveau** sur un thread dédié : la touche est vue avant le jeu (et avant l'Outil Capture de Windows), puis avalée.
-- Limites honnêtes :
-  - un jeu lancé **en administrateur** ne laisse pas passer les touches vers une app normale : lance alors ScreenApp en administrateur aussi ;
-  - les vieux jeux en **plein écran exclusif** (DirectX 9 surtout) peuvent se minimiser quand la sélection de zone s'ouvre ; l'image est déjà figée donc la capture marche, et `Ctrl+Impr. écran` (écran entier) ne vole jamais le focus ;
-  - le **contenu protégé** (Netflix, etc.) reste noir, et certains anti-triche peuvent bloquer la capture : c'est voulu par Windows / l'éditeur et ne se contourne pas.
-
-## Compiler
-
-Sous Windows :
-
-```
-cargo build --release
-```
-
-Depuis Linux (cross-compilation) :
-
-```
+```sh
 rustup target add x86_64-pc-windows-gnu
-sudo apt install gcc-mingw-w64-x86-64
-cargo build --release   # la cible est fixée dans .cargo/config.toml
+sudo apt install gcc-mingw-w64-x86-64 nsis   # Linux cross-compilation
+cargo build --release
+cd installer && makensis screenapp.nsi        # installer in dist/
 ```
 
-Le binaire est dans `target/x86_64-pc-windows-gnu/release/ScreenApp.exe`.
-Sous Windows avec la chaîne MSVC, retire la section `[build]` de `.cargo/config.toml`.
+On Windows with the MSVC toolchain, `cargo build --release` is enough once the `[build]` section of `.cargo/config.toml` is removed. Each push to `main` with a new version in `Cargo.toml` builds the installer, takes screenshots on Windows and publishes the release automatically.
+
+<p align="center"><sub>Made with care, one keystroke at a time.</sub></p>

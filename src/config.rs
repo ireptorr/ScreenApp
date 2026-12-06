@@ -52,6 +52,7 @@ pub struct Config {
     pub file_dest: Dest,
     pub text_dest: Dest,
     pub imgur_id: String,
+    pub imgbb_key: String,
     pub welcome_done: bool,
     pub tray_hint_shown: bool,
 }
@@ -76,11 +77,12 @@ impl Default for Config {
             hk_full: Hotkey { mods: MOD_CONTROL, vk: VK_SNAPSHOT as u32 },
             hk_gif: Hotkey { mods: MOD_SHIFT, vk: VK_SNAPSHOT as u32 },
             hk_window: Hotkey { mods: MOD_ALT, vk: VK_SNAPSHOT as u32 },
-            image_dest: if crate::upload::BUILTIN_IMGUR_ID.is_empty() { Dest::Catbox } else { Dest::Imgur },
+            image_dest: default_image_dest(),
             auto_upload: false,
             file_dest: Dest::Gofile,
             text_dest: Dest::Dpaste,
             imgur_id: String::new(),
+            imgbb_key: String::new(),
             welcome_done: false,
             tray_hint_shown: false,
         }
@@ -155,14 +157,15 @@ impl Config {
                 // paste.rs refuse désormais les envois : on passe à dpaste.com.
                 "text_dest" => c.text_dest = if v == "pasters" { Dest::Dpaste } else { Dest::from_key(v) },
                 "imgur_client_id" => c.imgur_id = v.to_string(),
+                "imgbb_key" => c.imgbb_key = v.to_string(),
                 "welcome_done" => c.welcome_done = v == "1",
                 "tray_hint_shown" => c.tray_hint_shown = v == "1",
                 _ => {}
             }
         }
         // 0.9.1 : Imgur (aperçu sur Discord) remplace Catbox, l'ancien choix par défaut.
-        if !dest_v2 && c.image_dest == Dest::Catbox && !crate::upload::BUILTIN_IMGUR_ID.is_empty() {
-            c.image_dest = Dest::Imgur;
+        if !dest_v2 && c.image_dest == Dest::Catbox && c.image_dest != default_image_dest() {
+            c.image_dest = default_image_dest();
         }
         Some(c)
     }
@@ -173,19 +176,42 @@ impl Config {
             "# Réglages de ScreenApp (modifiables dans l'app)\r\n\
              save={}\r\nfolder={}\r\nannotate_always={}\r\nnotify={}\r\n\
              sound={}\r\nformat={}\r\njpeg_quality={}\r\ncursor={}\r\nhide_icons={}\r\n\
-             hotkey_region={},{}\r\nhotkey_full={},{}\r\nhotkey_gif={},{}\r\nhotkey_window={},{}\r\nimage_dest={}\r\nauto_upload={}\r\nfile_dest={}\r\ntext_dest={}\r\nimgur_client_id={}\r\nwelcome_done={}\r\ntray_hint_shown={}\r\ncapture_toolbar={}\r\nlang={}\r\ntheme={}\r\nrecent_colors={}\r\nimage_dest_v2=1\r\n",
+             hotkey_region={},{}\r\nhotkey_full={},{}\r\nhotkey_gif={},{}\r\nhotkey_window={},{}\r\nimage_dest={}\r\nauto_upload={}\r\nfile_dest={}\r\ntext_dest={}\r\nimgur_client_id={}\r\nwelcome_done={}\r\ntray_hint_shown={}\r\ncapture_toolbar={}\r\nlang={}\r\ntheme={}\r\nrecent_colors={}\r\nimage_dest_v2=1\r\nimgbb_key={}\r\n",
             b(self.save), self.folder, b(self.annotate), b(self.notify),
             b(self.sound), self.format.ext(), self.jpeg_quality, b(self.cursor), b(self.hide_icons),
             self.hk_region.mods, self.hk_region.vk, self.hk_full.mods, self.hk_full.vk,
             self.hk_gif.mods, self.hk_gif.vk, self.hk_window.mods, self.hk_window.vk,
             self.image_dest.key(), b(self.auto_upload), self.file_dest.key(), self.text_dest.key(), self.imgur_id, b(self.welcome_done), b(self.tray_hint_shown), b(self.capture_toolbar), self.lang, self.theme,
             self.recent_colors.iter().map(|c| format!("{c:06X}")).collect::<Vec<_>>().join(","),
+            self.imgbb_key,
         );
         let p = path();
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(p, text);
+    }
+}
+
+/// Hébergeur d'images par défaut : celui dont l'app a une clé (aperçu sur Discord), sinon Catbox.
+pub fn default_image_dest() -> Dest {
+    if !crate::upload::BUILTIN_IMGBB_KEY.is_empty() {
+        Dest::Imgbb
+    } else if !crate::upload::BUILTIN_IMGUR_ID.is_empty() {
+        Dest::Imgur
+    } else {
+        Dest::Catbox
+    }
+}
+
+impl Config {
+    /// Clé de l'utilisateur pour un hébergeur qui en demande une.
+    pub fn key_for(&self, d: &Dest) -> String {
+        match d {
+            Dest::Imgur => self.imgur_id.clone(),
+            Dest::Imgbb => self.imgbb_key.clone(),
+            _ => String::new(),
+        }
     }
 }
 
