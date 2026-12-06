@@ -91,7 +91,9 @@ pub enum Page {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
     Nav(Page),
-    WelcomeDone,
+    TourNext,
+    TourPrev,
+    TourFinish,
     CaptureRegion,
     CaptureFull,
     CaptureGif,
@@ -717,6 +719,32 @@ unsafe fn draw_sidebar(p: &mut Painter, page: Page, c: &config::Config) {
         y += 40.0;
     }
 
+    // Visite guidée du premier lancement : une carte qui suit les pages.
+    if !c.welcome_done {
+        if let Some(i) = TOUR.iter().position(|(pg, _, _)| *pg == page) {
+            let (_, title, text) = TOUR[i];
+            let tc = R::new(10.0, 344.0, SIDE_W - 20.0, 134.0);
+            p.fill(tc, R_CARD, CARD);
+            p.stroke(tc, R_CARD, ACCENT, 1.0);
+            let step = if i == 0 { "Visite guidée".to_string() } else { format!("Étape {i} sur {}", TOUR.len() - 1) };
+            p.left(&step.to_uppercase(), &p.f.label, R::new(tc.x + 12.0, tc.y + 8.0, tc.w - 24.0, 16.0), ACCENT);
+            p.left(title, &p.f.body_bold, R::new(tc.x + 12.0, tc.y + 26.0, tc.w - 24.0, 20.0), TEXT);
+            p.left(text, &p.f.small, R::new(tc.x + 12.0, tc.y + 46.0, tc.w - 24.0, 46.0), MUTED);
+            let last = i == TOUR.len() - 1;
+            let bw = (tc.w - 32.0) / 2.0;
+            if i > 0 {
+                p.button(R::new(tc.x + 12.0, tc.y + 96.0, bw, 28.0), "Précédent", None, false, Act::TourPrev);
+            }
+            p.button(
+                R::new(tc.x + 20.0 + bw, tc.y + 96.0, bw, 28.0),
+                if last { "Terminer" } else { "Suivant" },
+                None,
+                true,
+                if last { Act::TourFinish } else { Act::TourNext },
+            );
+        }
+    }
+
     // Mise à jour disponible : ligne cliquable au-dessus de l'état.
     if let crate::update::Status::Available { version, .. } = crate::update_status() {
         let ur = R::new(10.0, WIN_H - 112.0, SIDE_W - 20.0, 44.0);
@@ -739,6 +767,14 @@ unsafe fn draw_sidebar(p: &mut Painter, page: Page, c: &config::Config) {
     p.keycaps(R::new(r.x + 80.0, r.y, r.w - 84.0, r.h), &config::hotkey_text(c.hk_region));
 }
 
+/// Étapes de la visite guidée : page, titre, explication.
+const TOUR: [(Page, &str, &str); 4] = [
+    (Page::Home, "Bienvenue", "Trois étapes rapides, puis ScreenApp file dans la zone de notification."),
+    (Page::Capture, "Tes captures", "Dossier ou presse-papiers seul, format, son, barre de dessin."),
+    (Page::Keys, "Tes touches", "Clique une touche puis appuie sur la combinaison voulue."),
+    (Page::Upload, "Tes envois", "Où partent images, fichiers et textes. Teste avec le bouton."),
+];
+
 unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
     let mut y;
     if !c.welcome_done {
@@ -748,13 +784,13 @@ unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
         p.fill(R::new(b.x, b.y + 16.0, 2.0, b.h - 32.0), 1.0, ACCENT);
         p.left("Bienvenue dans ScreenApp", &p.f.title, R::new(b.x + 22.0, b.y + 14.0, b.w - 44.0, 34.0), TEXT);
         p.left(
-            "Vérifie où vont tes captures et quelle touche les déclenche. Tout s'enregistre au fur et à mesure.",
+            "Une visite en 3 étapes pour tout régler une fois pour toutes : où vont tes captures, tes touches, et où partent tes envois.",
             &p.f.body_wrap,
             R::new(b.x + 22.0, b.y + 50.0, b.w - 44.0, 40.0),
             MUTED,
         );
-        p.button(R::new(b.x + 22.0, b.y + 86.0, 160.0, 30.0), "Régler la capture", None, true, Act::Nav(Page::Capture));
-        p.button(R::new(b.x + 192.0, b.y + 86.0, 110.0, 30.0), "C'est bon", None, false, Act::WelcomeDone);
+        p.button(R::new(b.x + 22.0, b.y + 86.0, 180.0, 30.0), "Commencer la visite", None, true, Act::TourNext);
+        p.button(R::new(b.x + 212.0, b.y + 86.0, 110.0, 30.0), "Passer", None, false, Act::TourFinish);
         y = b.y + b.h + 22.0;
     } else {
         page_header(p, r, "Accueil", "Une touche, une zone, c'est copié.");
@@ -1265,7 +1301,17 @@ unsafe fn act(a: Act) {
         Act::Nav(p) => {
             with(|u| u.page = p);
         }
-        Act::WelcomeDone => config::update(|c| c.welcome_done = true),
+        Act::TourNext | Act::TourPrev => {
+            let cur = with(|u| u.page).unwrap_or(Page::Home);
+            let i = TOUR.iter().position(|(pg, _, _)| *pg == cur).unwrap_or(0);
+            let j = if a == Act::TourNext { (i + 1).min(TOUR.len() - 1) } else { i.saturating_sub(1) };
+            with(|u| u.page = TOUR[j].0);
+        }
+        Act::TourFinish => {
+            // Configuration terminée : la fenêtre se ferme, ScreenApp reste dans la zone de notification.
+            config::update(|c| c.welcome_done = true);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
         Act::CaptureRegion | Act::CaptureFull => {
             // On cache la fenêtre le temps de la capture (lParam = 1 : la réafficher après).
             ShowWindow(hwnd, SW_HIDE);
