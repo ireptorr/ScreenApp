@@ -1,5 +1,6 @@
 //! Réglages, stockés en texte simple dans %APPDATA%\Capt\config.ini.
 
+use crate::upload::Dest;
 use std::path::PathBuf;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -10,21 +11,19 @@ pub struct Hotkey {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Upload {
-    None,
-    Imgur,
-    Catbox,
-    Litterbox,
+pub enum Format {
+    Png,
+    Jpg,
+    Bmp,
 }
 
-impl Upload {
-    pub const ALL: [Upload; 4] = [Upload::None, Upload::Imgur, Upload::Catbox, Upload::Litterbox];
-    pub fn key(self) -> &'static str {
+impl Format {
+    pub const ALL: [Format; 3] = [Format::Png, Format::Jpg, Format::Bmp];
+    pub fn ext(self) -> &'static str {
         match self {
-            Upload::None => "none",
-            Upload::Imgur => "imgur",
-            Upload::Catbox => "catbox",
-            Upload::Litterbox => "litterbox",
+            Format::Png => "png",
+            Format::Jpg => "jpg",
+            Format::Bmp => "bmp",
         }
     }
 }
@@ -33,11 +32,19 @@ impl Upload {
 pub struct Config {
     pub save: bool,
     pub folder: String,
-    pub annotate: bool,
+    pub annotate: bool, // toujours ouvrir les outils de dessin (sinon : Maj au relâchement)
+    pub sound: bool,
+    pub format: Format,
+    pub jpeg_quality: u8,
+    pub cursor: bool,
+    pub hide_icons: bool,
     pub notify: bool,
     pub hk_region: Hotkey,
     pub hk_full: Hotkey,
-    pub upload: Upload,
+    pub image_dest: Dest,
+    pub auto_upload: bool,
+    pub file_dest: Dest,
+    pub text_dest: Dest,
     pub imgur_id: String,
     pub welcome_done: bool,
     pub tray_hint_shown: bool,
@@ -48,11 +55,19 @@ impl Default for Config {
         Config {
             save: true,
             folder: crate::output::default_dir().to_string_lossy().into_owned(),
-            annotate: true,
+            annotate: false,
+            sound: true,
+            format: Format::Png,
+            jpeg_quality: 90,
+            cursor: false,
+            hide_icons: false,
             notify: true,
             hk_region: Hotkey { mods: 0, vk: VK_SNAPSHOT as u32 },
             hk_full: Hotkey { mods: MOD_CONTROL, vk: VK_SNAPSHOT as u32 },
-            upload: Upload::None,
+            image_dest: Dest::Catbox,
+            auto_upload: false,
+            file_dest: Dest::Catbox,
+            text_dest: Dest::PasteRs,
             imgur_id: String::new(),
             welcome_done: false,
             tray_hint_shown: false,
@@ -92,11 +107,27 @@ impl Config {
             match k {
                 "save" => c.save = v == "1",
                 "folder" if !v.is_empty() => c.folder = v.to_string(),
-                "annotate" => c.annotate = v == "1",
+                "annotate_always" => c.annotate = v == "1",
+                "sound" => c.sound = v == "1",
+                "format" => c.format = Format::ALL.into_iter().find(|f| f.ext() == v).unwrap_or(Format::Png),
+                "jpeg_quality" => c.jpeg_quality = v.parse::<u8>().unwrap_or(90).clamp(40, 100),
+                "cursor" => c.cursor = v == "1",
+                "hide_icons" => c.hide_icons = v == "1",
                 "notify" => c.notify = v == "1",
                 "hotkey_region" => c.hk_region = parse_hotkey(v).unwrap_or(c.hk_region),
                 "hotkey_full" => c.hk_full = parse_hotkey(v).unwrap_or(c.hk_full),
-                "upload" => c.upload = Upload::ALL.into_iter().find(|u| u.key() == v).unwrap_or(Upload::None),
+                "upload" => {
+                    // Ancienne version : un seul réglage d'envoi automatique.
+                    let d = Dest::from_key(v);
+                    c.auto_upload = d != Dest::None;
+                    if c.auto_upload {
+                        c.image_dest = d;
+                    }
+                }
+                "image_dest" => c.image_dest = Dest::from_key(v),
+                "auto_upload" => c.auto_upload = v == "1",
+                "file_dest" => c.file_dest = Dest::from_key(v),
+                "text_dest" => c.text_dest = Dest::from_key(v),
                 "imgur_client_id" => c.imgur_id = v.to_string(),
                 "welcome_done" => c.welcome_done = v == "1",
                 "tray_hint_shown" => c.tray_hint_shown = v == "1",
@@ -110,11 +141,13 @@ impl Config {
         let b = |v: bool| if v { "1" } else { "0" };
         let text = format!(
             "# Réglages de ScreenApp (modifiables dans l'app)\r\n\
-             save={}\r\nfolder={}\r\nannotate={}\r\nnotify={}\r\n\
-             hotkey_region={},{}\r\nhotkey_full={},{}\r\nupload={}\r\nimgur_client_id={}\r\nwelcome_done={}\r\ntray_hint_shown={}\r\n",
+             save={}\r\nfolder={}\r\nannotate_always={}\r\nnotify={}\r\n\
+             sound={}\r\nformat={}\r\njpeg_quality={}\r\ncursor={}\r\nhide_icons={}\r\n\
+             hotkey_region={},{}\r\nhotkey_full={},{}\r\nimage_dest={}\r\nauto_upload={}\r\nfile_dest={}\r\ntext_dest={}\r\nimgur_client_id={}\r\nwelcome_done={}\r\ntray_hint_shown={}\r\n",
             b(self.save), self.folder, b(self.annotate), b(self.notify),
+            b(self.sound), self.format.ext(), self.jpeg_quality, b(self.cursor), b(self.hide_icons),
             self.hk_region.mods, self.hk_region.vk, self.hk_full.mods, self.hk_full.vk,
-            self.upload.key(), self.imgur_id, b(self.welcome_done), b(self.tray_hint_shown),
+            self.image_dest.key(), b(self.auto_upload), self.file_dest.key(), self.text_dest.key(), self.imgur_id, b(self.welcome_done), b(self.tray_hint_shown),
         );
         let p = path();
         if let Some(dir) = p.parent() {

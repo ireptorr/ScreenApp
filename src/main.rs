@@ -10,6 +10,7 @@ mod capture;
 mod config;
 mod dxgi;
 mod hotkeys;
+mod json;
 mod log;
 mod output;
 mod overlay;
@@ -19,11 +20,11 @@ mod update;
 mod upload;
 mod util;
 
-use config::{Config, Upload};
+use config::Config;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::ptr::{null, null_mut};
-use upload::Target;
+use upload::{Dest, Kind};
 use util::{copy_wide, loword, wide};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -34,7 +35,12 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
-const WM_UPLOAD_DONE: u32 = WM_APP + 3; // lParam = Box<Result<String, String>>
+const WM_UPLOAD_DONE: u32 = WM_APP + 3; // lParam = Box<UploadDone>
+
+struct UploadDone {
+    result: Result<String, String>,
+    test: bool,
+}
 
 pub const CMD_REGION: usize = 10;
 pub const CMD_FULL: usize = 11;
@@ -42,11 +48,9 @@ pub const CMD_FOLDER: usize = 12;
 pub const CMD_OPEN: usize = 13;
 pub const CMD_QUIT: usize = 14;
 pub const CMD_SETTINGS: usize = 15;
-const ID_SEND_LAST_IMGUR: usize = 20;
-const ID_SEND_LAST_CATBOX: usize = 21;
-const ID_SEND_LAST_LITTER: usize = 22;
-pub const CMD_SEND_FILE_CATBOX: usize = 23;
-pub const CMD_SEND_FILE_LITTER: usize = 24;
+const ID_SEND_LAST: usize = 20;
+pub const CMD_SEND_FILE: usize = 23;
+pub const CMD_UPLOAD_PAGE: usize = 24;
 pub const CMD_SEND_TEXT: usize = 25;
 
 static MAIN: AtomicIsize = AtomicIsize::new(0);
@@ -321,7 +325,7 @@ unsafe fn do_capture(hwnd: HWND, region: bool) {
     let c = cfg();
     log::line(if region { "Capture zone demandée" } else { "Capture écran entier demandée" });
     let t0 = std::time::Instant::now();
-    let grabbed = capture::grab_virtual_screen();
+    let grabbed = capture::grab_virtual_screen(c.cursor, c.hide_icons);
     log::line(&format!(
         "Écran lu en {} ms : {}",
         t0.elapsed().as_millis(),
@@ -333,7 +337,10 @@ unsafe fn do_capture(hwnd: HWND, region: bool) {
             log::line("Sélection annulée");
         }
         if let Some(img) = img.filter(|i| i.w > 0 && i.h > 0) {
-            let d = output::deliver(hwnd, &img, c.save.then_some(c.folder.as_str()));
+            if c.sound {
+                play_shutter();
+            }
+            let d = output::deliver(hwnd, &img, c.save.then_some(c.folder.as_str()), c.format, c.jpeg_quality);
             log::line(&format!(
                 "Capture {}x{} livrée ; fichier : {}",
                 img.w,
@@ -345,34 +352,47 @@ unsafe fn do_capture(hwnd: HWND, region: bool) {
             } else {
                 let opens = d.path.as_ref().map(|p| p.to_string_lossy().into_owned());
                 let text = match &d.path {
-                    Some(_) => format!("{}.png enregistrée.\nCliquer pour l'ouvrir.", d.name),
+                    Some(_) => format!("{} enregistrée.\nCliquer pour l'ouvrir.", d.name),
                     None => "Prête à coller avec Ctrl+V.".to_string(),
                 };
                 notify(hwnd, "Capture copiée", &text, opens);
             }
-            if let Some(png) = d.png {
-                let auto = match c.upload {
-                    Upload::None => None,
-                    Upload::Imgur => Some(Target::Imgur(c.imgur_id.clone())),
-                    Upload::Catbox => Some(Target::Catbox),
-                    Upload::Litterbox => Some(Target::Litterbox),
-                };
-                if let Some(t) = auto {
-                    start_upload(hwnd, t, format!("{}.png", d.name), png.clone());
+            if let Some(png) = d.data {
+                if c.auto_upload && c.image_dest != Dest::None {
+                    start_upload(hwnd, c.image_dest.clone(), Kind::Image, d.name.clone(), png.clone(), false);
                 }
                 LAST.with(|l| *l.borrow_mut() = Some(Last { name: d.name, png }));
             }
         }
     }
     BUSY.with(|b| b.set(false));
+    trim_memory();
+}
+
+/// Petit son d'obturateur (ressource WAV intégrée, joué en asynchrone).
+fn play_shutter() {
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_NODEFAULT, SND_RESOURCE};
+    unsafe {
+        PlaySoundW(2 as _, GetModuleHandleW(null()), SND_RESOURCE | SND_ASYNC | SND_NODEFAULT);
+    }
+}
+
+/// Rend au système la mémoire utilisée pendant la capture : l'app retombe à quelques Mo.
+pub fn trim_memory() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 }
 
 /// Envoi en arrière-plan ; le résultat revient par WM_UPLOAD_DONE.
-fn start_upload(hwnd: HWND, target: Target, name: String, data: Vec<u8>) {
+fn start_upload(hwnd: HWND, dest: Dest, kind: Kind, name: String, data: Vec<u8>, test: bool) {
     let h = hwnd as isize;
+    let imgur = cfg().imgur_id;
+    log::line(&format!("Envoi de {name} vers {}", dest.name()));
     std::thread::spawn(move || {
-        let r: Result<String, String> = upload::send(&target, &name, &data);
-        let boxed = Box::into_raw(Box::new(r));
+        let result = upload::send(&dest, kind, &name, &data, &imgur);
+        let boxed = Box::into_raw(Box::new(UploadDone { result, test }));
         unsafe {
             if PostMessageW(h as HWND, WM_UPLOAD_DONE, 0, boxed as LPARAM) == 0 {
                 drop(Box::from_raw(boxed));
@@ -381,9 +401,66 @@ fn start_upload(hwnd: HWND, target: Target, name: String, data: Vec<u8>) {
     });
 }
 
+/// Destination effective pour un type (une image sans destination part sur Catbox).
+fn dest_for(kind: Kind) -> Dest {
+    let c = cfg();
+    match kind {
+        Kind::Image if c.image_dest == Dest::None => Dest::Catbox,
+        Kind::Image => c.image_dest,
+        Kind::File => c.file_dest,
+        Kind::Text => c.text_dest,
+    }
+}
+
+/// Bouton « Tester » : envoie une petite image ou un petit texte.
+pub fn test_upload(kind: Kind) {
+    let hwnd = MAIN.load(Relaxed) as HWND;
+    let dest = dest_for(kind);
+    let (name, data) = match kind {
+        Kind::Text => ("test.txt".to_string(), "Test d'envoi depuis ScreenApp".as_bytes().to_vec()),
+        _ => {
+            // Petite image dégradée aux couleurs de l'app.
+            let (w, h) = (64, 64);
+            let mut px = Vec::with_capacity(w * h * 4);
+            for y in 0..h {
+                for x in 0..w {
+                    let t = (x + y) as f32 / (w + h) as f32;
+                    px.extend_from_slice(&[(246.0 - 0.0 * t) as u8, (92.0 + 38.0 * t) as u8, (139.0 - 80.0 * t) as u8, 255]);
+                }
+            }
+            let img = capture::Image { x: 0, y: 0, w: w as i32, h: h as i32, px };
+            ("screenapp-test.png".to_string(), output::encode_png(&img).unwrap_or_default())
+        }
+    };
+    ui::set_test_status(kind, format!("Envoi vers {}…", dest.name()));
+    start_upload(hwnd, dest, kind, name, data, true);
+}
+
 unsafe fn open_path(path: &str) {
     let p = wide(path);
     ShellExecuteW(null_mut(), wide("open").as_ptr(), p.as_ptr(), null(), null(), SW_SHOWNORMAL);
+}
+
+/// Choix d'un fichier .sxcu à importer.
+pub fn pick_sxcu(hwnd: HWND) -> Option<std::path::PathBuf> {
+    unsafe {
+        let mut buf = vec![0u16; 2048];
+        let filter: Vec<u16> = "Hébergeur personnalisé (*.sxcu)\0*.sxcu\0Tous les fichiers\0*.*\0\0".encode_utf16().collect();
+        let title = wide("Importer un hébergeur");
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+        if GetOpenFileNameW(&mut ofn) == 0 {
+            return None;
+        }
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+    }
 }
 
 unsafe fn pick_file(hwnd: HWND) -> Option<String> {
@@ -407,31 +484,34 @@ unsafe fn pick_file(hwnd: HWND) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..n]))
 }
 
-unsafe fn send_last(hwnd: HWND, target: Target) {
-    match LAST.with(|l| l.borrow().as_ref().map(|l| (format!("{}.png", l.name), l.png.clone()))) {
-        Some((name, png)) => {
-            notify(hwnd, &format!("Envoi vers {}…", target.name()), &name, None);
-            start_upload(hwnd, target, name, png);
+unsafe fn send_last(hwnd: HWND) {
+    let dest = dest_for(Kind::Image);
+    match LAST.with(|l| l.borrow().as_ref().map(|l| (l.name.clone(), l.png.clone()))) {
+        Some((name, data)) => {
+            notify(hwnd, &format!("Envoi vers {}…", dest.name()), &name, None);
+            start_upload(hwnd, dest, Kind::Image, name, data, false);
         }
         None => notify_always(hwnd, "Aucune capture", "Fais d'abord une capture."),
     }
 }
 
-unsafe fn send_file(hwnd: HWND, target: Target) {
+pub unsafe fn send_file(hwnd: HWND, dest: Option<Dest>) {
+    let dest = dest.unwrap_or_else(|| dest_for(Kind::File));
     let Some(path) = pick_file(hwnd) else { return };
     let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let limit: u64 = match target {
-        Target::Litterbox => 1000 << 20,
-        _ => 200 << 20,
+    let limit: u64 = match dest {
+        Dest::Litterbox => 1000 << 20,
+        Dest::Catbox => 200 << 20,
+        _ => 2000 << 20,
     };
     match std::fs::metadata(&path) {
         Ok(m) if m.len() > limit => {
-            notify_always(hwnd, "Fichier trop gros", &format!("{} accepte {} Mo maximum.", target.name(), limit >> 20));
+            notify_always(hwnd, "Fichier trop gros", &format!("{} accepte {} Mo maximum.", dest.name(), limit >> 20));
         }
         Ok(_) => match std::fs::read(&path) {
             Ok(data) => {
-                notify(hwnd, &format!("Envoi vers {}…", target.name()), &name, None);
-                start_upload(hwnd, target, name, data);
+                notify(hwnd, &format!("Envoi vers {}…", dest.name()), &name, None);
+                start_upload(hwnd, dest, Kind::File, name, data, false);
             }
             Err(_) => notify_always(hwnd, "Lecture impossible", &name),
         },
@@ -440,13 +520,34 @@ unsafe fn send_file(hwnd: HWND, target: Target) {
 }
 
 unsafe fn send_text(hwnd: HWND) {
+    let dest = dest_for(Kind::Text);
     match output::clipboard_text(hwnd).filter(|t| !t.trim().is_empty()) {
         Some(t) => {
-            notify(hwnd, "Envoi vers paste.rs…", "Texte du presse-papiers", None);
-            start_upload(hwnd, Target::PasteRs, "texte.txt".into(), t.into_bytes());
+            notify(hwnd, &format!("Envoi vers {}…", dest.name()), "Texte du presse-papiers", None);
+            start_upload(hwnd, dest, Kind::Text, "texte.txt".into(), t.into_bytes(), false);
         }
         None => notify_always(hwnd, "Rien à envoyer", "Le presse-papiers ne contient pas de texte."),
     }
+}
+
+/// Importe un hébergeur personnalisé (.sxcu) et propose de l'utiliser.
+pub fn import_sxcu(path: &std::path::Path) -> Result<String, String> {
+    let c = upload::import_custom(path)?;
+    log::line(&format!("Hébergeur importé : {}", c.name));
+    let name = c.name.clone();
+    config::update(|cfg| {
+        // Le nouvel hébergeur devient la destination des types qu'il gère.
+        if c.kinds.contains(&Kind::Image) {
+            cfg.image_dest = Dest::Custom(name.clone());
+        }
+        if c.kinds.contains(&Kind::File) {
+            cfg.file_dest = Dest::Custom(name.clone());
+        }
+        if c.kinds.contains(&Kind::Text) {
+            cfg.text_dest = Dest::Custom(name.clone());
+        }
+    });
+    Ok(c.name)
 }
 
 unsafe fn show_menu(hwnd: HWND) {
@@ -458,16 +559,11 @@ unsafe fn show_menu(hwnd: HWND) {
     let last_flag = if has_last { 0 } else { MF_GRAYED };
 
     let send = CreatePopupMenu();
-    if !c.imgur_id.is_empty() {
-        add(send, ID_SEND_LAST_IMGUR, "Dernière capture → Imgur", last_flag);
-    }
-    add(send, ID_SEND_LAST_CATBOX, "Dernière capture → Catbox", last_flag);
-    add(send, ID_SEND_LAST_LITTER, "Dernière capture → Litterbox (72 h)", last_flag);
+    add(send, ID_SEND_LAST, &format!("Dernière capture → {}", dest_for(Kind::Image).name()), last_flag);
+    add(send, CMD_SEND_FILE, &format!("Un fichier ou une vidéo → {}…", dest_for(Kind::File).name()), 0);
+    add(send, CMD_SEND_TEXT, &format!("Texte du presse-papiers → {}", dest_for(Kind::Text).name()), 0);
     AppendMenuW(send, MF_SEPARATOR, 0, null());
-    add(send, CMD_SEND_FILE_CATBOX, "Un fichier ou une vidéo → Catbox…", 0);
-    add(send, CMD_SEND_FILE_LITTER, "Un fichier ou une vidéo → Litterbox (72 h)…", 0);
-    AppendMenuW(send, MF_SEPARATOR, 0, null());
-    add(send, CMD_SEND_TEXT, "Texte du presse-papiers → paste.rs", 0);
+    add(send, CMD_UPLOAD_PAGE, "Choisir les hébergeurs…", 0);
 
     let menu = CreatePopupMenu();
     add(menu, CMD_REGION, &format!("Capturer une zone\t{}", config::hotkey_text(c.hk_region)), 0);
@@ -501,12 +597,10 @@ unsafe fn on_command(hwnd: HWND, id: usize) {
             open_path(&c.folder);
         }
         CMD_OPEN | CMD_SETTINGS => ui::open(hwnd, None),
-        ID_SEND_LAST_IMGUR => send_last(hwnd, Target::Imgur(c.imgur_id)),
-        ID_SEND_LAST_CATBOX => send_last(hwnd, Target::Catbox),
-        ID_SEND_LAST_LITTER => send_last(hwnd, Target::Litterbox),
-        CMD_SEND_FILE_CATBOX => send_file(hwnd, Target::Catbox),
-        CMD_SEND_FILE_LITTER => send_file(hwnd, Target::Litterbox),
+        ID_SEND_LAST => send_last(hwnd),
+        CMD_SEND_FILE => send_file(hwnd, None),
         CMD_SEND_TEXT => send_text(hwnd),
+        CMD_UPLOAD_PAGE => ui::open(hwnd, Some(ui::Page::Upload)),
         CMD_QUIT => {
             log::line("Fermeture demandée");
             DestroyWindow(hwnd);
@@ -540,13 +634,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_UPLOAD_DONE => {
-            let r = *Box::from_raw(lp as *mut Result<String, String>);
-            match r {
+            let done = *Box::from_raw(lp as *mut UploadDone);
+            match &done.result {
                 Ok(link) => {
-                    output::copy_text(hwnd, &link);
+                    log::line(&format!("Envoi réussi : {link}"));
+                    output::copy_text(hwnd, link);
                     notify(hwnd, "Lien copié", &format!("{link}\nCliquer pour l'ouvrir."), Some(link.clone()));
                 }
-                Err(e) => notify_always(hwnd, "Échec de l'envoi", &e),
+                Err(e) => {
+                    log::line(&format!("Envoi échoué : {e}"));
+                    notify_always(hwnd, "Échec de l'envoi", e);
+                }
+            }
+            if done.test {
+                ui::test_result(done.result);
             }
             0
         }

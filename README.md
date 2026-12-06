@@ -23,11 +23,12 @@ Fermer la fenêtre (croix) laisse ScreenApp active dans la zone de notification 
 
 | Action | Par défaut |
 |---|---|
-| Capturer une zone | `Impr. écran` |
+| Capturer une zone (copiée dès la sélection) | `Impr. écran` |
+| Dessiner avant de valider | maintenir `Maj` en relâchant la souris |
 | Capturer l'écran entier (tous les moniteurs) | `Ctrl` + `Impr. écran` |
 | Annuler | `Échap` ou clic droit |
 
-### Outils de dessin (après la sélection)
+### Outils de dessin (Maj en relâchant, ou réglage « Toujours ouvrir le dessin »)
 
 | Outil | Touche |
 |---|---|
@@ -38,7 +39,15 @@ Fermer la fenêtre (croix) laisse ScreenApp active dans la zone de notification 
 | Valider | `Entrée`, `Ctrl+C`, double-clic ou ✓ |
 | Revenir à la sélection | clic droit |
 
-Chaque capture est copiée dans le presse-papiers (image classique + PNG), puis enregistrée et/ou envoyée selon les réglages.
+Chaque capture est copiée dans le presse-papiers, puis enregistrée (PNG, JPG ou BMP) et/ou envoyée selon les réglages. Options : son, curseur visible, icônes du bureau masquées.
+
+### Hébergeurs
+
+Une destination par type (images, fichiers et vidéos, texte), un bouton **Tester** pour chacune, et l'import d'hébergeurs personnalisés au format **.sxcu** (le format de config que la plupart des hébergeurs fournissent pour ShareX) : bouton ou glisser-déposer dans la fenêtre. Fichiers stockés dans `%APPDATA%\\ScreenApp\\uploaders`.
+
+### Publier une version
+
+Monter la version (Cargo.toml, res/screenapp.rc, res/screenapp.manifest, installer/screenapp.nsi), pousser, puis créer une release `vX.Y.Z` sur GitHub : l'action *Release* construit l'installateur et l'attache. L'app le propose ensuite via son bouton Mise à jour.
 
 ### Envoyer vers… (clic droit sur l'icône)
 

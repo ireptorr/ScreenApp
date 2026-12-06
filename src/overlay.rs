@@ -377,10 +377,30 @@ unsafe fn paint(hwnd: HWND) {
                 Some(r)
             }
             Mode::Select { anchor: None } => {
-                // Avant le clic : réticule.
+                // Avant le clic : réticule + rappel des touches à côté du curseur.
                 let (x, y) = st.cur;
                 FillRect(b, &RECT { left: 0, top: y, right: st.w, bottom: y + 1 }, accent);
                 FillRect(b, &RECT { left: x, top: 0, right: x + 1, bottom: st.h }, accent);
+                let hint: Vec<u16> = if st.annotate {
+                    " Glisse pour capturer · Échap : annuler ".encode_utf16().collect()
+                } else {
+                    " Glisse pour capturer · Maj en relâchant : dessiner · Échap : annuler ".encode_utf16().collect()
+                };
+                let font = make_font((12.0 * st.scale) as i32 + 2, FW_NORMAL as i32, "Segoe UI");
+                let of = SelectObject(b, font);
+                let mut sz = SIZE { cx: 0, cy: 0 };
+                GetTextExtentPoint32W(b, hint.as_ptr(), hint.len() as i32, &mut sz);
+                let off = (16.0 * st.scale) as i32;
+                let hx = if x + off + sz.cx < st.w { x + off } else { x - off - sz.cx };
+                let hy = if y + off + sz.cy < st.h { y + off } else { y - off - sz.cy };
+                let bg = CreateSolidBrush(0x00261E1A);
+                FillRect(b, &RECT { left: hx, top: hy, right: hx + sz.cx, bottom: hy + sz.cy + 4 }, bg);
+                DeleteObject(bg);
+                SetBkMode(b, TRANSPARENT as _);
+                SetTextColor(b, 0x00F5EEEC);
+                TextOutW(b, hx, hy + 2, hint.as_ptr(), hint.len() as i32);
+                SelectObject(b, of);
+                DeleteObject(font);
                 None
             }
             Mode::Edit(e) => {
@@ -496,8 +516,9 @@ unsafe fn on_lbutton_up(hwnd: HWND) {
     .flatten();
     if let Some(r) = to_edit {
         begin_edit(r);
-        // Sans outils de dessin : la sélection est capturée immédiatement.
-        if !with(|st| st.annotate).unwrap_or(true) {
+        // Par défaut la zone part tout de suite ; Maj (ou le réglage) ouvre les outils de dessin.
+        let shift = GetKeyState(VK_SHIFT as i32) < 0;
+        if !shift && !with(|st| st.annotate).unwrap_or(false) {
             validate(hwnd);
         }
     }

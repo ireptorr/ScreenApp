@@ -1,6 +1,7 @@
 //! Capture de l'écran virtuel (tous les moniteurs) dans un tampon BGRA.
 
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -42,7 +43,104 @@ pub fn bitmap_info(w: i32, h: i32) -> BITMAPINFO {
 
 /// Capture l'ensemble des écrans tel qu'affiché.
 /// DXGI d'abord (fonctionne par-dessus les jeux), GDI pour ce que DXGI n'a pas pu lire.
-pub fn grab_virtual_screen() -> Option<Image> {
+pub fn grab_virtual_screen(with_cursor: bool, hide_icons: bool) -> Option<Image> {
+    let icons = if hide_icons { desktop_icons() } else { null_mut() };
+    if !icons.is_null() {
+        unsafe {
+            ShowWindow(icons, SW_HIDE);
+            // Laisser le temps au bureau d'être recomposé sans les icônes.
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+    }
+    let img = grab_inner();
+    if !icons.is_null() {
+        unsafe { ShowWindow(icons, SW_SHOW) };
+    }
+    let mut img = img?;
+    if with_cursor {
+        draw_cursor(&mut img);
+    }
+    Some(img)
+}
+
+/// Fenêtre de la liste des icônes du bureau (sous Progman ou un WorkerW).
+fn desktop_icons() -> HWND {
+    use crate::util::wide;
+    unsafe {
+        let defview_class = wide("SHELLDLL_DefView");
+        let list_class = wide("SysListView32");
+        let mut defview = FindWindowExW(FindWindowW(wide("Progman").as_ptr(), null()), null_mut(), defview_class.as_ptr(), null());
+        if defview.is_null() {
+            // Avec un fond d'écran animé / diaporama, la vue est sous un WorkerW.
+            let mut w = FindWindowExW(null_mut(), null_mut(), wide("WorkerW").as_ptr(), null());
+            while !w.is_null() && defview.is_null() {
+                defview = FindWindowExW(w, null_mut(), defview_class.as_ptr(), null());
+                w = FindWindowExW(null_mut(), w, wide("WorkerW").as_ptr(), null());
+            }
+        }
+        if defview.is_null() {
+            return null_mut();
+        }
+        let list = FindWindowExW(defview, null_mut(), list_class.as_ptr(), null());
+        if list.is_null() || IsWindowVisible(list) == 0 {
+            null_mut()
+        } else {
+            list
+        }
+    }
+}
+
+/// Dessine le curseur de la souris sur l'image, à sa position actuelle.
+fn draw_cursor(img: &mut Image) {
+    unsafe {
+        let mut ci: CURSORINFO = std::mem::zeroed();
+        ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut ci) == 0 || ci.flags & CURSOR_SHOWING == 0 || ci.hCursor.is_null() {
+            return;
+        }
+        let mut ii: ICONINFO = std::mem::zeroed();
+        if GetIconInfo(ci.hCursor as HICON, &mut ii) == 0 {
+            return;
+        }
+        if !ii.hbmMask.is_null() {
+            DeleteObject(ii.hbmMask);
+        }
+        if !ii.hbmColor.is_null() {
+            DeleteObject(ii.hbmColor);
+        }
+        let size = 64;
+        let x = ci.ptScreenPos.x - ii.xHotspot as i32 - img.x;
+        let y = ci.ptScreenPos.y - ii.yHotspot as i32 - img.y;
+        // On dessine sur une petite copie de la zone, puis on la recolle.
+        let patch = img.crop(x, y, size, size);
+        if patch.w <= 0 || patch.h <= 0 {
+            return;
+        }
+        let (px0, py0) = (patch.x - img.x, patch.y - img.y);
+        let screen = GetDC(null_mut());
+        let mem = CreateCompatibleDC(screen);
+        let bi = bitmap_info(patch.w, -patch.h);
+        let mut bits: *mut core::ffi::c_void = null_mut();
+        let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if !bmp.is_null() && !bits.is_null() {
+            std::ptr::copy_nonoverlapping(patch.px.as_ptr(), bits as *mut u8, patch.px.len());
+            let old = SelectObject(mem, bmp);
+            DrawIconEx(mem, x - px0, y - py0, ci.hCursor as HICON, 0, 0, 0, null_mut(), DI_NORMAL);
+            GdiFlush();
+            let mut out = std::slice::from_raw_parts(bits as *const u8, patch.px.len()).to_vec();
+            for a in out.iter_mut().skip(3).step_by(4) {
+                *a = 255;
+            }
+            paste(img, px0, py0, patch.w, patch.h, &out);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+        }
+        DeleteDC(mem);
+        ReleaseDC(null_mut(), screen);
+    }
+}
+
+fn grab_inner() -> Option<Image> {
     let (x, y, w, h) = unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),

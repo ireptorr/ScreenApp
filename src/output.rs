@@ -1,6 +1,7 @@
 //! Sortie d'une capture : PNG sur disque + presse-papiers (formats DIB et PNG).
 
 use crate::capture::Image;
+use crate::config::Format;
 use crate::util::wide;
 use std::path::PathBuf;
 use std::ptr::null_mut;
@@ -42,15 +43,48 @@ pub fn file_name() -> String {
     )
 }
 
-fn new_file_path(dir: &std::path::Path, base: &str) -> PathBuf {
+fn new_file_path(dir: &std::path::Path, base: &str, ext: &str) -> PathBuf {
     let _ = std::fs::create_dir_all(dir);
-    let mut path = dir.join(format!("{base}.png"));
+    let mut path = dir.join(format!("{base}.{ext}"));
     let mut n = 2;
     while path.exists() {
-        path = dir.join(format!("{base}_{n}.png"));
+        path = dir.join(format!("{base}_{n}.{ext}"));
         n += 1;
     }
     path
+}
+
+fn encode_jpg(img: &Image, quality: u8) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let enc = jpeg_encoder::Encoder::new(&mut out, quality);
+    enc.encode(&img.px, img.w as u16, img.h as u16, jpeg_encoder::ColorType::Bgra).ok()?;
+    Some(out)
+}
+
+fn encode_bmp(img: &Image) -> Vec<u8> {
+    let hdr = std::mem::size_of::<BITMAPINFOHEADER>();
+    let row = (img.w * 4) as usize;
+    let size = 14 + hdr + row * img.h as usize;
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(size as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&((14 + hdr) as u32).to_le_bytes());
+    let bi = crate::capture::bitmap_info(img.w, img.h).bmiHeader;
+    out.extend_from_slice(unsafe { std::slice::from_raw_parts(&bi as *const _ as *const u8, hdr) });
+    for y in (0..img.h as usize).rev() {
+        out.extend_from_slice(&img.px[y * row..(y + 1) * row]);
+    }
+    out
+}
+
+/// Encode l'image dans le format choisi.
+pub fn encode(img: &Image, format: Format, quality: u8) -> Option<Vec<u8>> {
+    match format {
+        Format::Png => encode_png(img),
+        Format::Jpg => encode_jpg(img, quality),
+        Format::Bmp => Some(encode_bmp(img)),
+    }
 }
 
 pub fn encode_png(img: &Image) -> Option<Vec<u8>> {
@@ -130,28 +164,30 @@ fn copy_to_clipboard(owner: HWND, img: &Image, png: Option<&[u8]>) -> bool {
 
 /// Résultat d'une capture livrée.
 pub struct Delivered {
-    pub name: String,            // nom de base, sans extension
-    pub png: Option<Vec<u8>>,    // image encodée (pour l'envoi en ligne)
+    pub name: String,            // nom du fichier, avec extension
+    pub data: Option<Vec<u8>>,   // image encodée (pour l'envoi en ligne)
     pub path: Option<PathBuf>,   // fichier enregistré, si demandé
     pub save_error: bool,
 }
 
 /// Copie la capture et l'enregistre dans `folder` si fourni.
-pub fn deliver(owner: HWND, img: &Image, folder: Option<&str>) -> Delivered {
-    let png = encode_png(img);
-    copy_to_clipboard(owner, img, png.as_deref());
-    let name = file_name();
+pub fn deliver(owner: HWND, img: &Image, folder: Option<&str>, format: Format, quality: u8) -> Delivered {
+    let data = encode(img, format, quality);
+    let png_for_clip = if format == Format::Png { data.as_deref() } else { None };
+    copy_to_clipboard(owner, img, png_for_clip);
+    let name = format!("{}.{}", file_name(), format.ext());
     let mut path = None;
     let mut save_error = false;
-    if let (Some(dir), Some(data)) = (folder, png.as_ref()) {
-        let p = new_file_path(std::path::Path::new(dir), &name);
-        if std::fs::write(&p, data).is_ok() {
+    if let (Some(dir), Some(bytes)) = (folder, data.as_ref()) {
+        let stem = name.rsplit_once('.').map(|(a, _)| a).unwrap_or(&name);
+        let p = new_file_path(std::path::Path::new(dir), stem, format.ext());
+        if std::fs::write(&p, bytes).is_ok() {
             path = Some(p);
         } else {
             save_error = true;
         }
     }
-    Delivered { name, png, path, save_error }
+    Delivered { name, data, path, save_error }
 }
 
 /// Met du texte (un lien) dans le presse-papiers.

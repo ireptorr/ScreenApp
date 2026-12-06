@@ -5,7 +5,8 @@
 //! Direct2D et ses ressources sont libérés à la fermeture (l'app reste dans
 //! la zone de notification).
 
-use crate::config::{self, Upload};
+use crate::config::{self, Format};
+use crate::upload::{Dest, Kind};
 use crate::util::wide;
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
@@ -90,10 +91,18 @@ enum Act {
     ToggleSnip,
     Record(u8),
     ResetKeys,
-    SetUpload(Upload),
     ImgurHelp,
-    SendFile(bool),
-    SendText,
+    SendFile,
+    PickDest(u8),
+    Test(u8),
+    ToggleAutoUpload,
+    ImportSxcu,
+    RemoveCustom(usize),
+    SetFormat(u8),
+    SetQuality(u8),
+    ToggleSound,
+    ToggleCursor,
+    ToggleHideIcons,
     GitHub,
     OpenLog,
     CheckUpdate,
@@ -151,10 +160,13 @@ struct Ui {
     edit_font: HFONT,
     edit_brush: HBRUSH,
     edit_rect: Option<R>,
+    tests: [Option<(String, bool)>; 3],
+    customs: Vec<String>,
 }
 
 thread_local! {
     static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+    static LAST_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn with<T>(f: impl FnOnce(&mut Ui) -> T) -> Option<T> {
@@ -233,6 +245,7 @@ pub fn open(main: HWND, page: Option<Page>) {
         DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as _, 4);
         DwmSetWindowAttribute(hwnd, 35, &BG_COLORREF as *const u32 as _, 4);
 
+        windows_sys::Win32::UI::Shell::DragAcceptFiles(hwnd, 1);
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
         let welcome = !config::get().welcome_done;
         UI.with(|u| {
@@ -252,6 +265,8 @@ pub fn open(main: HWND, page: Option<Page>) {
                 edit_font: null_mut(),
                 edit_brush: CreateSolidBrush(FIELD_COLORREF),
                 edit_rect: None,
+                tests: [None, None, None],
+                customs: Vec::new(),
             })
         });
         let _ = welcome;
@@ -324,6 +339,7 @@ unsafe fn destroy(hwnd: HWND) {
         DeleteObject(ui.edit_brush);
     }
     let _ = hwnd;
+    crate::trim_memory();
     if !config::get().tray_hint_shown {
         config::update(|c| c.tray_hint_shown = true);
         crate::notify_always_info(
@@ -392,6 +408,11 @@ impl Painter<'_> {
 
     unsafe fn center(&self, s: &str, fmt: &IDWriteTextFormat, r: R, c: D2D1_COLOR_F) {
         self.text(s, fmt, r, c, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    /// Survol sans enregistrer de zone cliquable.
+    fn hovering(&self, _r: R, a: Act) -> bool {
+        self.hover == Some(a)
     }
 
     fn hit(&mut self, r: R, a: Act) -> bool {
@@ -531,7 +552,11 @@ unsafe fn render(u: &mut Ui) {
             Page::Home => draw_home(&mut p, content, &c),
             Page::Capture => draw_capture(&mut p, content, &c),
             Page::Keys => draw_keys(&mut p, content, &c, u.recording),
-            Page::Upload => u.edit_rect = draw_upload(&mut p, content, &c),
+            Page::Upload => {
+                let customs = crate::upload::customs();
+                u.customs = customs.iter().map(|c| c.name.clone()).collect();
+                u.edit_rect = draw_upload(&mut p, content, &c, &u.tests, &customs)
+            }
             Page::About => draw_about(&mut p, content),
         }
     }
@@ -676,37 +701,94 @@ unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
 }
 
 unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
-    page_header(p, r, "Capture", "Où vont tes captures et ce qui se passe après.");
-    let rows: Vec<(&str, String, Act, Option<bool>)> = vec![
-        (
-            "Enregistrer les captures sur ce PC",
-            "Désactivé : la capture va seulement dans le presse-papiers (Ctrl+V).".into(),
-            Act::ToggleSave,
-            Some(c.save),
-        ),
-        ("Dossier de destination", if c.save { c.folder.clone() } else { "Inutile tant que l'enregistrement est désactivé.".into() }, Act::ChangeFolder, None),
-        ("Outils de dessin après la sélection", "Flèches, rectangles, texte, flou… avant de valider. Sinon la zone est capturée directement.".into(), Act::ToggleAnnotate, Some(c.annotate)),
-        ("Notifications Windows", "Un petit message confirme chaque capture et chaque lien copié.".into(), Act::ToggleNotify, Some(c.notify)),
-        ("Lancer au démarrage de Windows", "ScreenApp démarre en silence avec Windows.".into(), Act::ToggleAutostart, Some(crate::autostart::is_enabled())),
-    ];
-    let card = R::new(r.x, 112.0, r.w, rows.len() as f32 * 68.0 + 8.0);
+    page_header(p, r, "Capture", "Où vont tes captures, dans quel format, et comment.");
+    // Carte « destination ».
+    let card = R::new(r.x, 112.0, r.w, 3.0 * 60.0 + 8.0);
     p.card(card);
+    let row_h = 60.0;
     let mut y = card.y + 4.0;
-    for (i, (title, desc, act, val)) in rows.into_iter().enumerate() {
-        let row = R::new(card.x + 20.0, y, card.w - 40.0, 68.0);
-        p.row_text(row, title, &desc);
-        match val {
-            Some(on) => p.toggle(R::new(row.x + row.w - 60.0, row.y, 60.0, row.h), on, act),
-            None => {
-                if c.save {
-                    p.button(R::new(row.x + row.w - 112.0, row.y + 18.0, 112.0, 32.0), "Changer…", Some(IC_FOLDER), false, act);
-                }
+    let row = |y: f32| R::new(card.x + 20.0, y, card.w - 40.0, row_h);
+
+    let r1 = row(y);
+    p.left("Enregistrer les captures sur ce PC", &p.f.body_bold, R::new(r1.x, r1.y + 8.0, r1.w - 80.0, 20.0), TEXT);
+    p.left("Désactivé : presse-papiers seulement (Ctrl+V), aucun fichier créé.", &p.f.small, R::new(r1.x, r1.y + 28.0, r1.w - 80.0, 20.0), MUTED);
+    p.toggle(R::new(r1.x + r1.w - 60.0, r1.y, 60.0, row_h), c.save, Act::ToggleSave);
+    p.separator(r1.x, y + row_h, r1.w);
+    y += row_h;
+
+    let r2 = row(y);
+    p.left("Dossier", &p.f.body_bold, R::new(r2.x, r2.y + 8.0, r2.w - 140.0, 20.0), if c.save { TEXT } else { MUTED });
+    p.left(&c.folder, &p.f.small, R::new(r2.x, r2.y + 28.0, r2.w - 140.0, 20.0), MUTED);
+    if c.save {
+        p.button(R::new(r2.x + r2.w - 112.0, r2.y + 14.0, 112.0, 32.0), "Changer…", Some(IC_FOLDER), false, Act::ChangeFolder);
+    }
+    p.separator(r2.x, y + row_h, r2.w);
+    y += row_h;
+
+    let r3 = row(y);
+    p.left("Format de l'image", &p.f.body_bold, R::new(r3.x, r3.y + 8.0, 200.0, 20.0), TEXT);
+    let desc = match c.format {
+        Format::Png => "PNG : qualité parfaite, idéal pour du texte et des interfaces.",
+        Format::Jpg => "JPG : fichiers bien plus légers, idéal pour photos et jeux.",
+        Format::Bmp => "BMP : sans compression, fichiers très lourds.",
+    };
+    p.left(desc, &p.f.small, R::new(r3.x, r3.y + 28.0, r3.w - 330.0, 30.0), MUTED);
+    // Contrôle segmenté.
+    let seg_w = 54.0;
+    let mut sx = r3.x + r3.w - 3.0 * seg_w;
+    let qual_w = 44.0;
+    if c.format == Format::Jpg {
+        sx -= 3.0 * qual_w + 14.0;
+    }
+    let seg = R::new(sx - 4.0, r3.y + 12.0, 3.0 * seg_w + 8.0, 36.0);
+    p.fill(seg, 10.0, rgb(0x11131A));
+    for (i, (f, label)) in [(Format::Png, "PNG"), (Format::Jpg, "JPG"), (Format::Bmp, "BMP")].into_iter().enumerate() {
+        let b = R::new(sx + i as f32 * seg_w, r3.y + 16.0, seg_w, 28.0);
+        let hov = p.hit(b, Act::SetFormat(i as u8));
+        if c.format == f {
+            p.fill_grad(b, 7.0, ACCENT_A, ACCENT_B);
+        } else if hov {
+            p.fill(b, 7.0, rgb(0x262A38));
+        }
+        p.center(label, &p.f.body_bold, b, if c.format == f { TEXT } else { rgb(0xB4B9C9) });
+    }
+    if c.format == Format::Jpg {
+        let qx = r3.x + r3.w - 3.0 * qual_w;
+        for (i, q) in [70u8, 85, 95].into_iter().enumerate() {
+            let b = R::new(qx + i as f32 * qual_w, r3.y + 16.0, qual_w - 4.0, 28.0);
+            let hov = p.hit(b, Act::SetQuality(q));
+            let sel = c.jpeg_quality == q;
+            p.fill(b, 7.0, if sel { rgb(0x2B2550) } else if hov { rgb(0x262A38) } else { rgb(0x1C1F2A) });
+            if sel {
+                p.stroke(b, 7.0, ACCENT_A, 1.5);
             }
+            p.center(&format!("{q}%"), &p.f.small, b, if sel { TEXT } else { MUTED });
         }
-        if i < 4 {
-            p.separator(row.x, y + 68.0, row.w);
-        }
-        y += 68.0;
+    }
+
+    // Tuiles d'options.
+    let tiles: [(&str, &str, bool, Act); 6] = [
+        ("Toujours ouvrir le dessin", "Sinon : maintiens Maj en relâchant.", c.annotate, Act::ToggleAnnotate),
+        ("Son de capture", "Un petit déclic à chaque capture.", c.sound, Act::ToggleSound),
+        ("Afficher le curseur", "La souris apparaît sur l'image.", c.cursor, Act::ToggleCursor),
+        ("Masquer les icônes du bureau", "Le temps de la capture seulement.", c.hide_icons, Act::ToggleHideIcons),
+        ("Notifications", "Confirme captures et liens copiés.", c.notify, Act::ToggleNotify),
+        ("Démarrer avec Windows", "En silence, prête à capturer.", crate::autostart::is_enabled(), Act::ToggleAutostart),
+    ];
+    let gap = 12.0;
+    let tw = (r.w - gap) / 2.0;
+    let th = 64.0;
+    let ty = card.y + card.h + 16.0;
+    for (i, (title, desc, on, a)) in tiles.into_iter().enumerate() {
+        let t = R::new(r.x + (i % 2) as f32 * (tw + gap), ty + (i / 2) as f32 * (th + gap), tw, th);
+        let hov = p.hovering(t, a);
+        p.fill(t, 14.0, if hov { CARD_HOVER } else { CARD });
+        p.stroke(t, 14.0, STROKE, 1.0);
+        p.left(title, &p.f.body_bold, R::new(t.x + 16.0, t.y + 12.0, t.w - 84.0, 20.0), TEXT);
+        p.left(desc, &p.f.small, R::new(t.x + 16.0, t.y + 32.0, t.w - 84.0, 20.0), MUTED);
+        p.toggle(R::new(t.x + t.w - 76.0, t.y, 60.0, th), on, a);
+        // Toute la tuile est cliquable.
+        p.hits.insert(0, (t, a));
     }
 }
 
@@ -716,7 +798,7 @@ unsafe fn draw_keys(p: &mut Painter, r: R, c: &config::Config, recording: Option
     p.card(card);
     let mut y = card.y + 4.0;
     for (i, title, desc, hk) in [
-        (1u8, "Capturer une zone", "Fige l'écran, tu sélectionnes, tu dessines, tu valides.", c.hk_region),
+        (1u8, "Capturer une zone", "Sélectionne : c'est copié aussitôt. Maj en relâchant pour dessiner.", c.hk_region),
         (2u8, "Capturer l'écran entier", "Tous les moniteurs, sans rien demander.", c.hk_full),
     ] {
         let row = R::new(card.x + 20.0, y, card.w - 40.0, 68.0);
@@ -742,67 +824,109 @@ unsafe fn draw_keys(p: &mut Painter, r: R, c: &config::Config, recording: Option
 }
 
 /// Renvoie l'emplacement du champ « Client ID » s'il doit être affiché.
-unsafe fn draw_upload(p: &mut Painter, r: R, c: &config::Config) -> Option<R> {
-    page_header(p, r, "Envoi en ligne", "Envoi automatique après chaque capture : le lien est copié tout seul.");
-    let gap = 12.0;
-    let cw = (r.w - gap) / 2.0;
-    let opts = [
-        (Upload::None, "Aucun", "Les captures restent sur ton PC."),
-        (Upload::Catbox, "Catbox", "Permanent, sans compte."),
-        (Upload::Litterbox, "Litterbox", "Supprimé après 72 h."),
-        (Upload::Imgur, "Imgur", "Demande un Client ID gratuit."),
+unsafe fn draw_upload(
+    p: &mut Painter,
+    r: R,
+    c: &config::Config,
+    tests: &[Option<(String, bool)>; 3],
+    customs: &[crate::upload::Custom],
+) -> Option<R> {
+    page_header(p, r, "Envoi en ligne", "Choisis où partent tes images, fichiers et textes. Le lien est copié tout seul.");
+    p.button(R::new(r.x + r.w - 190.0, 30.0, 190.0, 34.0), "Envoyer un fichier…", Some(IC_UPLOAD), true, Act::SendFile);
+
+    let row_h = 62.0;
+    let card = R::new(r.x, 112.0, r.w, 3.0 * row_h + 8.0);
+    p.card(card);
+    let rows = [
+        (0u8, IC_CAMERA, "Images", "Captures d'écran", &c.image_dest),
+        (1u8, IC_VIDEO, "Fichiers et vidéos", "Envoyer un fichier…", &c.file_dest),
+        (2u8, IC_PASTE, "Texte", "Texte du presse-papiers", &c.text_dest),
     ];
-    for (i, (u, title, desc)) in opts.into_iter().enumerate() {
-        let cr = R::new(r.x + (i % 2) as f32 * (cw + gap), 112.0 + (i / 2) as f32 * (72.0 + gap), cw, 72.0);
-        let hov = p.hit(cr, Act::SetUpload(u));
-        let sel = c.upload == u;
-        p.fill(cr, 14.0, if hov || sel { CARD_HOVER } else { CARD });
-        if sel {
-            if let Some(br) = p.gradient(cr, ACCENT_A, ACCENT_C) {
-                let rr = D2D1_ROUNDED_RECT { rect: cr.inset(1.0, 1.0).d2d(), radiusX: 14.0, radiusY: 14.0 };
-                p.rt.DrawRoundedRectangle(&rr, &br, 2.0, None);
-            }
-        } else {
-            p.stroke(cr, 14.0, STROKE, 1.0);
+    let mut y = card.y + 4.0;
+    for (i, ic, title, desc, dest) in rows {
+        let row = R::new(card.x + 18.0, y, card.w - 36.0, row_h);
+        let ib = R::new(row.x, row.y + 12.0, 38.0, 38.0);
+        p.fill(ib, 10.0, rgb(0x232838));
+        p.center(ic, &p.f.icon, ib, ACCENT_C);
+        p.left(title, &p.f.body_bold, R::new(row.x + 52.0, row.y + 10.0, 200.0, 20.0), TEXT);
+        let (status, col) = match &tests[i as usize] {
+            Some((t, ok)) => (t.clone(), if *ok { GOOD } else { rgb(0xF87171) }),
+            None => (desc.to_string(), MUTED),
+        };
+        p.left(&status, &p.f.small, R::new(row.x + 52.0, row.y + 32.0, row.w - 52.0 - 290.0, 20.0), col);
+        let label = if i == 0 && *dest == Dest::None { "Aucun".to_string() } else { dest.name() };
+        p.chip(R::new(row.x + row.w - 280.0, row.y + 14.0, 186.0, 34.0), &format!("{label}  ▾"), false, Act::PickDest(i));
+        p.button(R::new(row.x + row.w - 84.0, row.y + 14.0, 84.0, 34.0), "Tester", None, false, Act::Test(i));
+        if i < 2 {
+            p.separator(row.x, y + row_h, row.w);
         }
-        // Bouton radio.
-        let cx = cr.x + 26.0;
-        let cy = cr.y + cr.h / 2.0;
-        if let (Some(ring), Some(dot)) = (p.brush(if sel { ACCENT_C } else { MUTED }), p.brush(ACCENT_C)) {
-            let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 8.0, radiusY: 8.0 };
-            p.rt.DrawEllipse(&e, &ring, 1.5, None);
-            if sel {
-                let e2 = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 4.0, radiusY: 4.0 };
-                p.rt.FillEllipse(&e2, &dot);
-            }
-        }
-        p.left(title, &p.f.body_bold, R::new(cr.x + 46.0, cr.y + 14.0, cr.w - 56.0, 22.0), TEXT);
-        p.left(desc, &p.f.small, R::new(cr.x + 46.0, cr.y + 36.0, cr.w - 56.0, 20.0), MUTED);
+        y += row_h;
     }
-    let mut y = 112.0 + 2.0 * (72.0 + gap) + 6.0;
+
+    // Envoi automatique.
+    let mut y = card.y + card.h + 14.0;
+    let t = R::new(r.x, y, r.w, 56.0);
+    let hov = p.hovering(t, Act::ToggleAutoUpload);
+    p.fill(t, 14.0, if hov { CARD_HOVER } else { CARD });
+    p.stroke(t, 14.0, STROKE, 1.0);
+    p.left("Envoyer chaque capture automatiquement", &p.f.body_bold, R::new(t.x + 18.0, t.y + 8.0, t.w - 100.0, 20.0), TEXT);
+    p.left("La capture part vers la destination « Images » et le lien remplace l'image dans le presse-papiers.", &p.f.small, R::new(t.x + 18.0, t.y + 28.0, t.w - 100.0, 20.0), MUTED);
+    p.toggle(R::new(t.x + t.w - 76.0, t.y, 60.0, t.h), c.auto_upload, Act::ToggleAutoUpload);
+    p.hits.insert(0, (t, Act::ToggleAutoUpload));
+    y += 56.0 + 14.0;
+
     let mut edit = None;
-    if c.upload == Upload::Imgur {
-        p.left("Client ID Imgur", &p.f.body_bold, R::new(r.x, y, 140.0, 34.0), TEXT);
-        let field = R::new(r.x + 140.0, y, r.w - 140.0 - 150.0, 34.0);
+    if [&c.image_dest, &c.file_dest, &c.text_dest].iter().any(|d| **d == Dest::Imgur) {
+        p.left("Client ID Imgur", &p.f.body_bold, R::new(r.x, y, 130.0, 34.0), TEXT);
+        let field = R::new(r.x + 130.0, y, r.w - 130.0 - 160.0, 34.0);
         p.fill(field, 8.0, rgb(0x181B25));
         p.stroke(field, 8.0, STROKE, 1.0);
         edit = Some(field.inset(12.0, 8.0));
-        p.button(R::new(r.x + r.w - 140.0, y, 140.0, 34.0), "Créer un Client ID", Some(IC_LINK), false, Act::ImgurHelp);
-        y += 50.0;
+        p.button(R::new(r.x + r.w - 150.0, y, 150.0, 34.0), "Créer un Client ID", Some(IC_LINK), false, Act::ImgurHelp);
+        y += 46.0;
     }
 
-    p.left("Envoyer maintenant", &p.f.h2, R::new(r.x, y, r.w, 24.0), TEXT);
-    y += 32.0;
-    let bw = (r.w - 2.0 * gap) / 3.0;
-    p.button(R::new(r.x, y, bw, 38.0), "Fichier → Catbox", Some(IC_VIDEO), false, Act::SendFile(false));
-    p.button(R::new(r.x + bw + gap, y, bw, 38.0), "Fichier → 72 h", Some(IC_VIDEO), false, Act::SendFile(true));
-    p.button(R::new(r.x + 2.0 * (bw + gap), y, bw, 38.0), "Texte → paste.rs", Some(IC_PASTE), false, Act::SendText);
-    p.left(
-        "Vidéos et fichiers : Catbox jusqu'à 200 Mo, Litterbox jusqu'à 1 Go. Le texte vient du presse-papiers.",
-        &p.f.small,
-        R::new(r.x, y + 46.0, r.w, 20.0),
-        MUTED,
-    );
+    // Hébergeurs personnalisés.
+    p.left("Hébergeurs personnalisés", &p.f.h2, R::new(r.x, y, 300.0, 30.0), TEXT);
+    p.button(R::new(r.x + r.w - 170.0, y - 2.0, 170.0, 32.0), "Importer un .sxcu…", None, false, Act::ImportSxcu);
+    y += 38.0;
+    if customs.is_empty() {
+        p.left(
+            "Ton hébergeur propose un fichier .sxcu (souvent « config ShareX ») ? Glisse-le dans cette fenêtre ou importe-le : il sera prêt à l'emploi.",
+            &p.f.small,
+            R::new(r.x, y, r.w, 36.0),
+            MUTED,
+        );
+    } else {
+        let mut x = r.x;
+        for (i, cu) in customs.iter().enumerate() {
+            let kinds: Vec<&str> = cu.kinds.iter().map(|k| match k {
+                Kind::Image => "images",
+                Kind::File => "fichiers",
+                Kind::Text => "texte",
+            }).collect();
+            let label = format!("{}  ·  {}", cu.name, kinds.join(", "));
+            let wdt = (label.chars().count() as f32 * 6.6 + 54.0).min(r.w);
+            if x + wdt > r.x + r.w {
+                x = r.x;
+                y += 40.0;
+            }
+            if y + 34.0 > WIN_H - 8.0 {
+                break;
+            }
+            let chip = R::new(x, y, wdt, 32.0);
+            p.fill(chip, 8.0, rgb(0x1C1F2A));
+            p.stroke(chip, 8.0, STROKE, 1.0);
+            p.left(&label, &p.f.small, R::new(chip.x + 12.0, chip.y, chip.w - 40.0, chip.h), TEXT);
+            let xr = R::new(chip.x + chip.w - 30.0, chip.y + 4.0, 24.0, 24.0);
+            let hov = p.hit(xr, Act::RemoveCustom(i));
+            if hov {
+                p.fill(xr, 6.0, rgb(0x3A2030));
+            }
+            p.center("✕", &p.f.small, xr, if hov { rgb(0xF87171) } else { MUTED });
+            x += wdt + 8.0;
+        }
+    }
     edit
 }
 
@@ -973,13 +1097,35 @@ unsafe fn act(a: Act) {
                 c.hk_full = d.hk_full;
             });
         }
-        Act::SetUpload(up) => config::update(|c| c.upload = up),
         Act::ImgurHelp => crate::open_url("https://api.imgur.com/oauth2/addclient"),
-        Act::SendFile(litter) => {
-            PostMessageW(main, WM_COMMAND, if litter { crate::CMD_SEND_FILE_LITTER } else { crate::CMD_SEND_FILE_CATBOX }, 0);
+        Act::PickDest(i) => pick_dest(hwnd, i),
+        Act::Test(i) => crate::test_upload(kind_of(i)),
+        Act::ToggleAutoUpload => config::update(|c| c.auto_upload = !c.auto_upload),
+        Act::ImportSxcu => {
+            if let Some(path) = crate::pick_sxcu(hwnd) {
+                import_path(&path);
+            }
         }
-        Act::SendText => {
-            PostMessageW(main, WM_COMMAND, crate::CMD_SEND_TEXT, 0);
+        Act::RemoveCustom(i) => {
+            if let Some(name) = with(|u| u.customs.get(i).cloned()).flatten() {
+                crate::upload::remove_custom(&name);
+                let gone = Dest::Custom(name);
+                config::update(|c| {
+                    for (d, def) in [(&mut c.image_dest, Dest::Catbox), (&mut c.file_dest, Dest::Catbox), (&mut c.text_dest, Dest::PasteRs)] {
+                        if *d == gone {
+                            *d = def;
+                        }
+                    }
+                });
+            }
+        }
+        Act::SetFormat(i) => config::update(|c| c.format = Format::ALL[i as usize % 3]),
+        Act::SetQuality(q) => config::update(|c| c.jpeg_quality = q),
+        Act::ToggleSound => config::update(|c| c.sound = !c.sound),
+        Act::ToggleCursor => config::update(|c| c.cursor = !c.cursor),
+        Act::ToggleHideIcons => config::update(|c| c.hide_icons = !c.hide_icons),
+        Act::SendFile => {
+            PostMessageW(main, WM_COMMAND, crate::CMD_SEND_FILE, 0);
         }
         Act::GitHub => crate::open_url("https://github.com/ireptorr/capt"),
         Act::CheckUpdate => crate::check_update(),
@@ -996,6 +1142,103 @@ unsafe fn act(a: Act) {
         }
     }
     redraw();
+}
+
+fn kind_of(i: u8) -> Kind {
+    match i {
+        0 => Kind::Image,
+        1 => Kind::File,
+        _ => Kind::Text,
+    }
+}
+
+/// Menu des destinations possibles pour un type.
+unsafe fn pick_dest(hwnd: HWND, i: u8) {
+    let kind = kind_of(i);
+    let c = config::get();
+    let cur = match kind {
+        Kind::Image => c.image_dest.clone(),
+        Kind::File => c.file_dest.clone(),
+        Kind::Text => c.text_dest.clone(),
+    };
+    let mut options = Dest::builtins(kind);
+    for cu in crate::upload::customs() {
+        if cu.kinds.contains(&kind) {
+            options.push(Dest::Custom(cu.name));
+        }
+    }
+    let menu = CreatePopupMenu();
+    for (n, d) in options.iter().enumerate() {
+        let label = match d {
+            Dest::None => "Aucun (pas d'envoi)".to_string(),
+            Dest::Litterbox => "Litterbox (supprimé après 72 h)".to_string(),
+            Dest::Imgur => "Imgur (Client ID requis)".to_string(),
+            Dest::Custom(name) => format!("{name} (personnalisé)"),
+            other => other.name(),
+        };
+        let flags = MF_STRING | if *d == cur { MF_CHECKED } else { 0 };
+        AppendMenuW(menu, flags, n + 1, wide(&label).as_ptr());
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    AppendMenuW(menu, MF_STRING, 1000, wide("Importer un hébergeur (.sxcu)…").as_ptr());
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, null()) as usize;
+    DestroyMenu(menu);
+    if cmd == 1000 {
+        if let Some(path) = crate::pick_sxcu(hwnd) {
+            import_path(&path);
+        }
+    } else if cmd >= 1 && cmd <= options.len() {
+        let d = options[cmd - 1].clone();
+        config::update(|c| match kind {
+            Kind::Image => c.image_dest = d,
+            Kind::File => c.file_dest = d,
+            Kind::Text => c.text_dest = d,
+        });
+        with(|u| u.tests[i as usize] = None);
+    }
+}
+
+/// Importe un .sxcu et affiche le résultat dans la page Envoi.
+unsafe fn import_path(path: &std::path::Path) {
+    match crate::import_sxcu(path) {
+        Ok(name) => {
+            with(|u| {
+                u.page = Page::Upload;
+                u.tests = [Some((format!("« {name} » importé et sélectionné. Clique sur Tester."), true)), None, None];
+            });
+        }
+        Err(e) => {
+            with(|u| {
+                u.page = Page::Upload;
+                u.tests[0] = Some((format!("Import impossible : {e}"), false));
+            });
+        }
+    }
+    redraw();
+}
+
+/// Statut affiché pendant un test d'envoi.
+pub fn set_test_status(kind: Kind, text: String) {
+    let i = kind as usize;
+    with(|u| {
+        u.tests[i] = Some((text, true));
+        LAST_TEST.with(|l| l.set(i));
+    });
+    unsafe { redraw() };
+}
+
+/// Résultat d'un test d'envoi.
+pub fn test_result(r: Result<String, String>) {
+    let i = LAST_TEST.with(|l| l.get());
+    with(|u| {
+        u.tests[i] = Some(match r {
+            Ok(link) => (format!("Réussi, lien copié : {link}"), true),
+            Err(e) => (format!("Échec : {e}"), false),
+        })
+    });
+    unsafe { redraw() };
 }
 
 unsafe fn on_key_recorded(vk: u32, mods: u32) {
@@ -1129,6 +1372,22 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             SetTextColor(dc, TEXT_COLORREF);
             SetBkColor(dc, FIELD_COLORREF);
             with(|u| u.edit_brush as LRESULT).unwrap_or(0)
+        }
+        WM_DROPFILES => {
+            // Glisser-déposer : un .sxcu est importé, tout autre fichier est envoyé.
+            use windows_sys::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+            let drop = wp as HDROP;
+            let n = DragQueryFileW(drop, u32::MAX, null_mut(), 0);
+            for k in 0..n {
+                let mut buf = [0u16; 1024];
+                let len = DragQueryFileW(drop, k, buf.as_mut_ptr(), buf.len() as u32) as usize;
+                let path = std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+                if path.extension().map(|e| e.eq_ignore_ascii_case("sxcu")).unwrap_or(false) {
+                    import_path(&path);
+                }
+            }
+            DragFinish(drop);
+            0
         }
         WM_CLOSE => {
             DestroyWindow(hwnd);
