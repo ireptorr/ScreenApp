@@ -1475,6 +1475,7 @@ unsafe fn draw_upload(
 
     let mut edit = None;
     if [&c.image_dest, &c.file_dest, &c.text_dest].iter().any(|d| **d == Dest::Imgur) {
+        let builtin = !crate::upload::BUILTIN_IMGUR_ID.is_empty();
         p.left("Client ID Imgur", &p.f.body_bold, R::new(r.x, y, 130.0, 34.0), P().text);
         let field = R::new(r.x + 130.0, y, r.w - 130.0 - 160.0, 34.0);
         p.fill(field, R_CTRL, P().field);
@@ -1483,7 +1484,11 @@ unsafe fn draw_upload(
         p.button(R::new(r.x + r.w - 150.0, y, 150.0, 34.0), "Créer un Client ID", Some(IC_LINK), false, Act::ImgurHelp);
         y += 40.0;
         p.left(
-            "Sur la page Imgur : connecte-toi, donne un nom (ex. ScreenApp), choisis « Anonymous usage without user authorization », mets https://imgur.com en callback et ton e-mail, valide, puis colle ici le Client ID affiché.",
+            if builtin {
+                "Facultatif : ScreenApp a déjà le sien. Mets le tien seulement si Imgur refuse tes envois (quota). Si Imgur est indisponible, l'image part sur Catbox."
+            } else {
+                "Sur la page Imgur : connecte-toi, donne un nom (ex. ScreenApp), choisis « Anonymous usage without user authorization », mets https://imgur.com en callback et ton e-mail, valide, puis colle ici le Client ID affiché."
+            },
             &p.f.small,
             R::new(r.x, y, r.w, 34.0),
             P().muted,
@@ -1982,7 +1987,8 @@ unsafe fn pick_dest(hwnd: HWND, i: u8) {
             let label = match d {
                 Dest::None => "Aucun (pas d'envoi)".to_string(),
                 Dest::Litterbox => "Litterbox (supprimé après 72 h)".to_string(),
-                Dest::Imgur => "Imgur (Client ID requis)".to_string(),
+                Dest::Imgur if crate::upload::BUILTIN_IMGUR_ID.is_empty() => "Imgur (Client ID requis)".to_string(),
+                Dest::Imgur => "Imgur (aperçu sur Discord)".to_string(),
                 Dest::Custom(name) => format!("{name} (personnalisé)"),
                 other => other.name(),
             };

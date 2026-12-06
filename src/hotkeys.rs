@@ -96,6 +96,10 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
             // Impr. écran n'envoie parfois que le relâchement : on accepte les deux.
             if is_down || (is_up && k.vkCode == VK_SNAPSHOT as u32) {
                 RECORD_TO.store(0, Relaxed);
+                // Le relâchement de cette touche ne doit pas lancer le raccourci qu'on vient de lui donner.
+                if is_down {
+                    DOWN.store(k.vkCode, Relaxed);
+                }
                 PostMessageW(rec as HWND, WM_KEY_RECORDED, k.vkCode as usize, current_mods() as isize);
             }
             return 1;

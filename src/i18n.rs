@@ -253,4 +253,6 @@ static TABLE: &[(&str, &str)] = &[
     ("Litterbox (supprimé après 72 h)", "Litterbox (deleted after 72 h)"),
     ("Imgur (Client ID requis)", "Imgur (Client ID required)"),
     ("Dossier (un sous-dossier par mois)", "Folder (one subfolder per month)"),
+    ("Imgur (aperçu sur Discord)", "Imgur (Discord preview)"),
+    ("Facultatif : ScreenApp a déjà le sien. Mets le tien seulement si Imgur refuse tes envois (quota). Si Imgur est indisponible, l'image part sur Catbox.", "Optional: ScreenApp has its own. Add yours only if Imgur rejects your uploads (quota). If Imgur is unavailable, the image goes to Catbox."),
 ];

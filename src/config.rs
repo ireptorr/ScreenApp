@@ -76,7 +76,7 @@ impl Default for Config {
             hk_full: Hotkey { mods: MOD_CONTROL, vk: VK_SNAPSHOT as u32 },
             hk_gif: Hotkey { mods: MOD_SHIFT, vk: VK_SNAPSHOT as u32 },
             hk_window: Hotkey { mods: MOD_ALT, vk: VK_SNAPSHOT as u32 },
-            image_dest: Dest::Catbox,
+            image_dest: if crate::upload::BUILTIN_IMGUR_ID.is_empty() { Dest::Catbox } else { Dest::Imgur },
             auto_upload: false,
             file_dest: Dest::Gofile,
             text_dest: Dest::Dpaste,
@@ -117,10 +117,12 @@ impl Config {
             })
             .ok()?;
         let mut c = Config::default();
+        let mut dest_v2 = false;
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
             match k {
+                "image_dest_v2" => dest_v2 = true,
                 "save" => c.save = v == "1",
                 "folder" if !v.is_empty() => c.folder = v.to_string(),
                 "annotate_always" => c.annotate = v == "1",
@@ -158,6 +160,10 @@ impl Config {
                 _ => {}
             }
         }
+        // 0.9.1 : Imgur (aperçu sur Discord) remplace Catbox, l'ancien choix par défaut.
+        if !dest_v2 && c.image_dest == Dest::Catbox && !crate::upload::BUILTIN_IMGUR_ID.is_empty() {
+            c.image_dest = Dest::Imgur;
+        }
         Some(c)
     }
 
@@ -167,7 +173,7 @@ impl Config {
             "# Réglages de ScreenApp (modifiables dans l'app)\r\n\
              save={}\r\nfolder={}\r\nannotate_always={}\r\nnotify={}\r\n\
              sound={}\r\nformat={}\r\njpeg_quality={}\r\ncursor={}\r\nhide_icons={}\r\n\
-             hotkey_region={},{}\r\nhotkey_full={},{}\r\nhotkey_gif={},{}\r\nhotkey_window={},{}\r\nimage_dest={}\r\nauto_upload={}\r\nfile_dest={}\r\ntext_dest={}\r\nimgur_client_id={}\r\nwelcome_done={}\r\ntray_hint_shown={}\r\ncapture_toolbar={}\r\nlang={}\r\ntheme={}\r\nrecent_colors={}\r\n",
+             hotkey_region={},{}\r\nhotkey_full={},{}\r\nhotkey_gif={},{}\r\nhotkey_window={},{}\r\nimage_dest={}\r\nauto_upload={}\r\nfile_dest={}\r\ntext_dest={}\r\nimgur_client_id={}\r\nwelcome_done={}\r\ntray_hint_shown={}\r\ncapture_toolbar={}\r\nlang={}\r\ntheme={}\r\nrecent_colors={}\r\nimage_dest_v2=1\r\n",
             b(self.save), self.folder, b(self.annotate), b(self.notify),
             b(self.sound), self.format.ext(), self.jpeg_quality, b(self.cursor), b(self.hide_icons),
             self.hk_region.mods, self.hk_region.vk, self.hk_full.mods, self.hk_full.vk,

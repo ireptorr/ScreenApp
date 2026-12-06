@@ -283,7 +283,23 @@ fn urlencode(s: &str) -> String {
 // ---------- Envoi ----------
 
 /// Envoie `data` (nommé `file_name`) vers `dest` et renvoie le lien public.
+/// Client ID Imgur de ScreenApp (envois anonymes, non listés), utilisé quand l'utilisateur n'a pas mis le sien.
+/// Un Client ID n'est pas un secret : il identifie l'app, comme dans ShareX.
+pub const BUILTIN_IMGUR_ID: &str = "";
+
+/// Envoi ; si Imgur refuse ou est injoignable (pays bloqué, quota), l'image part sur Catbox.
 pub fn send(dest: &Dest, kind: Kind, file_name: &str, data: &[u8], imgur_id: &str) -> Result<String, String> {
+    let id = if imgur_id.is_empty() { BUILTIN_IMGUR_ID } else { imgur_id };
+    match send_to(dest, kind, file_name, data, id) {
+        Err(e) if *dest == Dest::Imgur && kind == Kind::Image => {
+            crate::log::line(&format!("Imgur indisponible ({e}), envoi sur Catbox"));
+            send_to(&Dest::Catbox, kind, file_name, data, id).map_err(|e2| format!("{e} Catbox : {e2}"))
+        }
+        r => r,
+    }
+}
+
+fn send_to(dest: &Dest, kind: Kind, file_name: &str, data: &[u8], imgur_id: &str) -> Result<String, String> {
     let ok_link = |status: u32, body: Vec<u8>, who: &str| {
         let text = String::from_utf8_lossy(&body);
         let link = text.trim();
