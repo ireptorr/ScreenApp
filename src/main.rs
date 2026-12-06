@@ -63,10 +63,11 @@ pub const CMD_SEND_TEXT: usize = 25;
 
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 
-/// Dernière capture, gardée pour « Envoyer vers… ».
+/// Dernière capture, gardée pour « Envoyer vers… » : son fichier si elle est enregistrée
+/// (rien en mémoire), sinon l'image encodée.
 struct Last {
     name: String,
-    png: Vec<u8>,
+    data: upload::Data,
 }
 
 thread_local! {
@@ -132,8 +133,10 @@ fn main() {
         TASKBAR_CREATED.with(|t| t.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())));
 
         // Fenêtre invisible qui reçoit les raccourcis et les clics sur l'icône.
+        // Fenêtre cachée de type « outil » : elle reçoit les messages (icône, raccourcis) sans faire
+        // apparaître ScreenApp comme une app à déplier dans le Gestionnaire des tâches.
         let hwnd = CreateWindowExW(
-            0, class.as_ptr(), wide("ScreenApp").as_ptr(), 0,
+            WS_EX_TOOLWINDOW, class.as_ptr(), wide("ScreenApp").as_ptr(), WS_POPUP,
             0, 0, 0, 0, null_mut(), null_mut(), hinst, null(),
         );
         if hwnd.is_null() {
@@ -198,6 +201,9 @@ fn main() {
         if let Some((dest, path)) = &upload_arg {
             send_path(hwnd, dest, path);
         }
+        if !ui::is_visible() {
+            trim_memory(); // démarrage en arrière-plan : l'app retombe tout de suite au minimum
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -227,18 +233,29 @@ unsafe fn enable_dark_menus() {
     }
 }
 
-/// Mémoire physique utilisée par l'app, en Mo.
+/// Mémoire utilisée par l'app, en Mo : la même mesure que la colonne « Mémoire » du Gestionnaire
+/// des tâches (pages privées en mémoire vive), ou l'ensemble de travail sur les anciens Windows.
 pub fn memory_mb() -> f32 {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    mem_counters().0 as f32 / 1_048_576.0
+}
+
+/// (privé en mémoire vive, ensemble de travail, mémoire réservée), en octets.
+pub fn mem_counters() -> (usize, usize, usize) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     unsafe {
-        let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
-        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
-            pmc.WorkingSetSize as f32 / 1_048_576.0
-        } else {
-            0.0
+        let mut pmc: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc as *mut _ as *mut PROCESS_MEMORY_COUNTERS, pmc.cb) != 0 {
+            let private = if pmc.PrivateWorkingSetSize > 0 { pmc.PrivateWorkingSetSize } else { pmc.WorkingSetSize };
+            return (private, pmc.WorkingSetSize, pmc.PrivateUsage);
         }
+        let mut old: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        old.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut old, old.cb) != 0 {
+            return (old.WorkingSetSize, old.WorkingSetSize, old.PagefileUsage);
+        }
+        (0, 0, 0)
     }
 }
 
@@ -411,6 +428,8 @@ unsafe fn notify(hwnd: HWND, title: &str, text: &str, opens: Option<String>) {
     if cfg().notify {
         CLICK_OPENS.with(|c| *c.borrow_mut() = opens);
         show_balloon(hwnd, title, text, NIIF_INFO);
+    } else {
+        set_note_image(None); // aperçu préparé mais inutile : libéré tout de suite
     }
 }
 
@@ -419,6 +438,9 @@ unsafe fn notify_always(hwnd: HWND, title: &str, text: &str) {
     CLICK_OPENS.with(|c| *c.borrow_mut() = None);
     show_balloon(hwnd, title, text, NIIF_WARNING);
 }
+
+/// Taille maximale (pixels) des aperçus gardés pour les notifications.
+const NOTE_PX: i32 = 256;
 
 thread_local! {
     /// Image de la prochaine notification (aperçu de la capture, miniature du fichier).
@@ -471,29 +493,50 @@ unsafe fn icon_from_image(img: &capture::Image, size: i32) -> HICON {
     icon
 }
 
+thread_local! {
+    /// Icône de la dernière notification : gardée vivante tant que Windows peut l'afficher.
+    static BALLOON_ICON: Cell<isize> = const { Cell::new(0) };
+}
+
 unsafe fn show_balloon(hwnd: HWND, title: &str, text: &str, icon: u32) {
+    balloon(hwnd, title, text, icon, 2);
+}
+
+/// Notification. `scale` : taille de l'aperçu en multiples de SM_CXICON (0 : icône standard).
+/// Si Windows refuse l'icône personnalisée, on renvoie la même notification avec l'icône standard.
+unsafe fn balloon(hwnd: HWND, title: &str, text: &str, icon: u32, scale: i32) -> bool {
     let mut nid = tray_data(hwnd);
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = icon | NIIF_NOSOUND;
+    copy_wide(&mut nid.szInfoTitle, &i18n::tr(title));
+    copy_wide(&mut nid.szInfo, &i18n::tr(text));
     // Aperçu de la capture si on en a un, sinon le logo de l'app (jamais l'icône « info » de Windows).
-    let mut made: HICON = null_mut();
-    if icon == NIIF_INFO {
-        let size = GetSystemMetrics(SM_CXICON) * 2;
-        made = match NOTE_IMG.with(|n| n.borrow_mut().take()) {
-            Some(img) => icon_from_image(&img, size),
+    let note = NOTE_IMG.with(|n| n.borrow_mut().take());
+    if icon == NIIF_INFO && scale > 0 {
+        let size = GetSystemMetrics(SM_CXICON) * scale;
+        let made = match &note {
+            Some(img) => icon_from_image(img, size),
             None => LoadImageW(GetModuleHandleW(null()), 1 as _, IMAGE_ICON, size, size, 0) as HICON,
         };
         if !made.is_null() {
-            nid.hBalloonIcon = made;
-            nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND;
+            let old = BALLOON_ICON.with(|b| b.replace(made as isize));
+            if old != 0 {
+                DestroyIcon(old as HICON);
+            }
+            let mut custom = nid;
+            custom.hBalloonIcon = made;
+            custom.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND;
+            if Shell_NotifyIconW(NIM_MODIFY, &custom) != 0 {
+                return true;
+            }
+            log::line(&format!("Notification avec aperçu refusée (erreur {}), icône standard", GetLastError()));
         }
     }
-    copy_wide(&mut nid.szInfoTitle, &i18n::tr(title));
-    copy_wide(&mut nid.szInfo, &i18n::tr(text));
-    Shell_NotifyIconW(NIM_MODIFY, &nid);
-    if !made.is_null() {
-        DestroyIcon(made);
+    let ok = Shell_NotifyIconW(NIM_MODIFY, &nid) != 0;
+    if !ok {
+        log::line(&format!("Notification refusée (erreur {})", GetLastError()));
     }
+    ok
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -541,10 +584,14 @@ unsafe fn do_capture(hwnd: HWND, mode: Mode) {
     ));
     if let Some(full) = grabbed {
         let img = match mode {
-            Mode::Region => overlay::select_region(&full, c.annotate),
+            Mode::Region => overlay::select_region(full, c.annotate), // l'écran passe à la sélection, sans copie
             Mode::Full => Some(full),
             Mode::Window => match window_rect {
-                Some(r) => Some(full.crop(r.left - full.x, r.top - full.y, r.right - r.left, r.bottom - r.top)),
+                Some(r) => {
+                    let win = full.crop(r.left - full.x, r.top - full.y, r.right - r.left, r.bottom - r.top);
+                    drop(full); // l'écran entier n'est plus utile
+                    Some(win)
+                }
                 None => Some(full),
             },
         };
@@ -577,7 +624,7 @@ unsafe fn do_capture(hwnd: HWND, mode: Mode) {
                 };
                 // Envoi automatique : une seule notification, celle du lien.
                 if !(c.auto_upload && c.image_dest != Dest::None) {
-                    set_note_image(Some(img.clone()));
+                    set_note_image(Some(img.fit(NOTE_PX, NOTE_PX)));
                     notify(hwnd, "Capture copiée", &text, opens);
                 }
             }
@@ -588,11 +635,16 @@ unsafe fn do_capture(hwnd: HWND, mode: Mode) {
             };
             history::add(kind, &d.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), "", Some(&img));
             if let Some(png) = d.data {
+                // Enregistrée : l'envoi relit le fichier, l'image encodée est libérée tout de suite.
+                let data = match d.path.as_deref().and_then(upload::Data::file) {
+                    Some(f) => f,
+                    None => upload::Data::Mem(png),
+                };
                 if c.auto_upload && c.image_dest != Dest::None {
-                    remember_upload_thumb(&d.name, Some(img.clone()));
-                    start_upload(hwnd, c.image_dest.clone(), Kind::Image, d.name.clone(), png.clone(), false);
+                    remember_upload_thumb(&d.name, Some(img.fit(NOTE_PX, NOTE_PX)));
+                    start_upload(hwnd, c.image_dest.clone(), Kind::Image, d.name.clone(), data.clone(), false);
                 }
-                LAST.with(|l| *l.borrow_mut() = Some(Last { name: d.name, png }));
+                LAST.with(|l| *l.borrow_mut() = Some(Last { name: d.name, data }));
             }
         }
     }
@@ -624,7 +676,7 @@ unsafe fn toggle_gif(hwnd: HWND) {
     if BUSY.with(|b| b.replace(true)) {
         return;
     }
-    let rect = capture::grab_virtual_screen(false, false).and_then(|full| overlay::select_rect(&full));
+    let rect = capture::grab_virtual_screen(false, false).and_then(overlay::select_rect);
     BUSY.with(|b| b.set(false));
     trim_memory();
     if let Some(r) = rect {
@@ -667,6 +719,7 @@ unsafe fn gif_done(hwnd: HWND, r: Result<(Vec<u8>, f32), String>) {
                 Some(path.to_string_lossy().into_owned()),
             );
             if c.auto_upload && c.image_dest != Dest::None {
+                let data = upload::Data::file(&path).unwrap_or(upload::Data::Mem(data));
                 start_upload(hwnd, c.image_dest.clone(), Kind::Image, name, data, false);
             }
         }
@@ -692,7 +745,7 @@ pub fn trim_memory() {
 }
 
 /// Envoi en arrière-plan ; le résultat revient par WM_UPLOAD_DONE.
-fn start_upload(hwnd: HWND, dest: Dest, kind: Kind, name: String, data: Vec<u8>, test: bool) {
+fn start_upload(hwnd: HWND, dest: Dest, kind: Kind, name: String, data: upload::Data, test: bool) {
     let h = hwnd as isize;
     let imgur = cfg().key_for(&dest);
     log::line(&format!("Envoi de {name} vers {}", dest.name()));
@@ -708,6 +761,7 @@ fn start_upload(hwnd: HWND, dest: Dest, kind: Kind, name: String, data: Vec<u8>,
             }
         })));
         let result = upload::send(&dest, kind, &name, &data, &imgur);
+        drop(data);
         upload::set_progress(None);
         let boxed = Box::into_raw(Box::new(UploadDone { result, test, name }));
         unsafe {
@@ -750,7 +804,7 @@ pub fn test_upload(kind: Kind) {
         }
     };
     ui::set_test_status(kind, format!("Envoi vers {}…", dest.name()));
-    start_upload(hwnd, dest, kind, name, data, true);
+    start_upload(hwnd, dest, kind, name, upload::Data::Mem(data), true);
 }
 
 unsafe fn open_path(path: &str) {
@@ -803,7 +857,7 @@ unsafe fn pick_file(hwnd: HWND) -> Option<String> {
 
 unsafe fn send_last(hwnd: HWND) {
     let dest = dest_for(Kind::Image);
-    match LAST.with(|l| l.borrow().as_ref().map(|l| (l.name.clone(), l.png.clone()))) {
+    match LAST.with(|l| l.borrow().as_ref().map(|l| (l.name.clone(), l.data.clone()))) {
         Some((name, data)) => {
             start_upload(hwnd, dest, Kind::Image, name, data, false);
         }
@@ -864,24 +918,20 @@ unsafe fn upload_path(hwnd: HWND, dest: Dest, kind: Kind, path: &str) {
     let thumb = history::shell_thumb(path);
     history::add(label, path, "", thumb.as_ref());
     let fname = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    remember_upload_thumb(&fname, thumb);
+    remember_upload_thumb(&fname, thumb.map(|t| t.fit(NOTE_PX, NOTE_PX)));
     let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let limit: u64 = match dest {
         Dest::Litterbox => 1000 << 20,
         Dest::Catbox => 200 << 20,
         _ => 2000 << 20,
     };
-    match std::fs::metadata(&path) {
-        Ok(m) if m.len() > limit => {
+    // Le fichier n'est pas chargé en mémoire : il est lu par morceaux pendant l'envoi.
+    match upload::Data::file(std::path::Path::new(path)) {
+        Some(d) if d.len() > limit => {
             notify_always(hwnd, "Fichier trop gros", &format!("{} accepte {} Mo maximum.", dest.name(), limit >> 20));
         }
-        Ok(_) => match std::fs::read(&path) {
-            Ok(data) => {
-                start_upload(hwnd, dest, kind, name, data, false);
-            }
-            Err(_) => notify_always(hwnd, "Lecture impossible", &name),
-        },
-        Err(_) => notify_always(hwnd, "Fichier introuvable", &name),
+        Some(d) => start_upload(hwnd, dest, kind, name, d, false),
+        None => notify_always(hwnd, "Fichier introuvable", &name),
     }
 }
 
@@ -889,7 +939,7 @@ unsafe fn send_text(hwnd: HWND) {
     let dest = dest_for(Kind::Text);
     match output::clipboard_text(hwnd).filter(|t| !t.trim().is_empty()) {
         Some(t) => {
-            start_upload(hwnd, dest, Kind::Text, "texte.txt".into(), t.into_bytes(), false);
+            start_upload(hwnd, dest, Kind::Text, "texte.txt".into(), upload::Data::Mem(t.into_bytes()), false);
         }
         None => notify_always(hwnd, "Rien à envoyer", "Le presse-papiers ne contient pas de texte."),
     }
@@ -1057,6 +1107,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             UPDATE.with(|u| *u.borrow_mut() = st);
             ui::refresh();
+            if !ui::is_visible() {
+                trim_memory(); // vérification finie : WinHTTP rend sa mémoire
+            }
             0
         }
         WM_UPLOAD_PROGRESS => {
@@ -1088,6 +1141,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if done.test {
                 ui::test_result(done.result);
             }
+            trim_memory();
             0
         }
         WM_TRAY => {

@@ -39,7 +39,27 @@ fn save_screen(name: &str) {
     }
 }
 
-/// Pendant la sélection : photo de la barre, puis de la palette, puis on ferme.
+/// Zone tracée par le test de sélection (coordonnées de l'image).
+const PICK: windows_sys::Win32::Foundation::RECT = windows_sys::Win32::Foundation::RECT { left: 40, top: 30, right: 360, bottom: 230 };
+
+/// Sélection classique (sans barre dès l'appui) : la zone est tracée tout de suite.
+unsafe extern "system" fn pick_timer(_: HWND, _: u32, id: usize, _: u32) {
+    windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(std::ptr::null_mut(), id);
+    crate::overlay::test_pick(PICK);
+}
+
+/// La capture rendue est-elle exactement la zone tracée de l'écran d'origine ?
+fn same_as_source(res: &Option<Image>, src: &Image) -> String {
+    let want = src.crop(PICK.left, PICK.top, PICK.right - PICK.left, PICK.bottom - PICK.top);
+    match res {
+        None => "aucune image rendue".into(),
+        Some(i) if i.w != want.w || i.h != want.h => format!("taille {}x{} au lieu de {}x{}", i.w, i.h, want.w, want.h),
+        Some(i) if i.px != want.px => "pixels différents de l'écran".into(),
+        Some(i) => format!("{}x{}, pixels identiques à l'écran", i.w, i.h),
+    }
+}
+
+/// Pendant la sélection : photo de la barre, puis de la palette, puis une zone tracée.
 unsafe extern "system" fn overlay_timer(_: HWND, _: u32, id: usize, _: u32) {
     let step = STEP.with(|s| {
         let v = s.get() + 1;
@@ -50,6 +70,7 @@ unsafe extern "system" fn overlay_timer(_: HWND, _: u32, id: usize, _: u32) {
         1 => save_screen("overlay-toolbar.png"),
         2 => crate::overlay::test_open_palette(),
         3 => save_screen("overlay-palette.png"),
+        4 => crate::overlay::test_pick(PICK),
         _ => {
             windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(std::ptr::null_mut(), id);
             crate::overlay::cancel();
@@ -57,11 +78,167 @@ unsafe extern "system" fn overlay_timer(_: HWND, _: u32, id: usize, _: u32) {
     }
 }
 
+unsafe fn pump(ms: u64) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE};
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    let mut msg: MSG = std::mem::zeroed();
+    while std::time::Instant::now() < end {
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
+/// Mémoire à cet instant : la colonne « Mémoire » du Gestionnaire des tâches, puis le détail.
+fn mem(report: &mut String, label: &str) {
+    let (private, ws, commit) = crate::mem_counters();
+    let mb = |b: usize| b as f32 / 1_048_576.0;
+    let _ = writeln!(
+        report,
+        "MÉMOIRE {label} : {:.1} Mo (ensemble de travail {:.1} Mo, mémoire réservée {:.1} Mo)",
+        mb(private),
+        mb(ws),
+        mb(commit)
+    );
+}
+
+/// Au repos : on rend la mémoire comme l'app le fait après chaque action, puis on attend.
+unsafe fn idle(report: &mut String, label: &str) {
+    crate::trim_memory();
+    pump(2000);
+    mem(report, label);
+}
+
+/// Bibliothèques graphiques chargées dans l'app (pilote de la carte graphique compris).
+fn gpu_modules() -> String {
+    use windows_sys::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleBaseNameW};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let keys = ["d3d11", "d3d12", "d3d10warp", "dxgi", "d2d1", "dwrite", "nvwgf", "nvd3d", "nvldumd", "igd", "igc", "amdxx", "atidxx", "aticfx", "wintypes"];
+    let mut found = Vec::new();
+    unsafe {
+        let mut mods = vec![std::ptr::null_mut(); 512];
+        let mut need = 0u32;
+        if K32EnumProcessModules(GetCurrentProcess(), mods.as_mut_ptr(), (mods.len() * std::mem::size_of::<usize>()) as u32, &mut need) != 0 {
+            let n = (need as usize / std::mem::size_of::<usize>()).min(mods.len());
+            for &m in &mods[..n] {
+                let mut name = [0u16; 260];
+                let len = K32GetModuleBaseNameW(GetCurrentProcess(), m, name.as_mut_ptr(), 260) as usize;
+                let name = String::from_utf16_lossy(&name[..len]).to_lowercase();
+                if keys.iter().any(|k| name.starts_with(k)) {
+                    found.push(name);
+                }
+            }
+        }
+    }
+    if found.is_empty() { "aucune".into() } else { found.join(", ") }
+}
+
+/// Petit serveur local qui reçoit un envoi et le jette : mesure de l'envoi d'un gros fichier
+/// sans rien mettre en ligne. Renvoie le port et le nombre d'octets reçus à la fin.
+fn sink_server() -> Option<(u16, std::thread::JoinHandle<u64>)> {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = l.local_addr().ok()?.port();
+    let h = std::thread::spawn(move || {
+        let Ok((mut s, _)) = l.accept() else { return 0 };
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut head = Vec::new();
+        let body_start = loop {
+            let n = s.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                return 0;
+            }
+            head.extend_from_slice(&buf[..n]);
+            if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+        };
+        let text = String::from_utf8_lossy(&head[..body_start]).to_lowercase();
+        let len: u64 = text.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        let mut got = (head.len() - body_start) as u64;
+        while got < len {
+            match s.read(&mut buf) {
+                Ok(n) if n > 0 => got += n as u64,
+                _ => break,
+            }
+        }
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        got
+    });
+    Some((port, h))
+}
+
+/// Mémoire étape par étape : repos, capture, fenêtre (rendu logiciel puis carte graphique), gros envoi.
+unsafe fn memory_steps(r: &mut String, hwnd: HWND, dir: &Path) {
+    idle(r, "au repos, au démarrage");
+    if let Some(img) = crate::capture::grab_virtual_screen(false, false) {
+        mem(r, &format!("capture {}x{} en mémoire", img.w, img.h));
+        let _ = writeln!(r, "MODULES après la capture : {}", gpu_modules());
+        let path = dir.join("memoire-capture.png");
+        if let Some(png) = crate::output::encode_png(&img) {
+            let _ = std::fs::write(&path, png);
+            crate::history::add("Écran", &path.to_string_lossy(), "", Some(&img));
+        }
+    }
+    idle(r, "au repos après une capture");
+
+    for (gpu, how) in [(false, "rendu logiciel"), (true, "carte graphique")] {
+        crate::ui::test_use_gpu(gpu);
+        crate::ui::test_open(hwnd, crate::ui::Page::Home, false);
+        pump(1500);
+        mem(r, &format!("fenêtre ouverte, accueil ({how})"));
+        let _ = writeln!(r, "MODULES fenêtre ouverte ({how}) : {}", gpu_modules());
+        crate::ui::test_open(hwnd, crate::ui::Page::History, false);
+        pump(1000);
+        mem(r, &format!("fenêtre ouverte, historique ({how})"));
+        crate::ui::test_open(hwnd, crate::ui::Page::History, true);
+        pump(1000);
+        mem(r, &format!("visionneuse ouverte sur la capture ({how})"));
+        crate::ui::test_close();
+        pump(300);
+        idle(r, &format!("au repos après fermeture de la fenêtre ({how})"));
+        let _ = writeln!(r, "MODULES après fermeture ({how}) : {}", gpu_modules());
+    }
+    crate::ui::test_use_gpu(false);
+
+    // Gros fichier : lu par morceaux, la mémoire ne doit presque pas bouger.
+    let big = std::env::temp_dir().join("screenapp-memtest.bin");
+    let size: usize = 200 << 20;
+    let written = std::fs::File::create(&big).and_then(|f| f.set_len(size as u64)).is_ok();
+    if let (true, Some((port, server))) = (written, sink_server()) {
+        crate::trim_memory();
+        let before = crate::mem_counters().2;
+        let peak = std::rc::Rc::new(std::cell::Cell::new(before));
+        let p2 = peak.clone();
+        crate::upload::set_progress(Some(Box::new(move |_, _| p2.set(p2.get().max(crate::mem_counters().2)))));
+        let t = std::time::Instant::now();
+        let res = crate::upload::Data::file(&big).map(|d| crate::upload::post_raw(&format!("http://127.0.0.1:{port}/"), &d));
+        crate::upload::set_progress(None);
+        let got = server.join().unwrap_or(0);
+        let extra = (peak.get().saturating_sub(before)) as f32 / 1_048_576.0;
+        let ok = matches!(res, Some(Ok((200, _)))) && got == size as u64 && extra < 16.0;
+        line(
+            r,
+            ok,
+            "Envoi d'un fichier de 200 Mo (serveur local)",
+            &format!("{} Mo reçus en {} ms, mémoire en plus pendant l'envoi : {extra:.1} Mo", got >> 20, t.elapsed().as_millis()),
+        );
+    } else {
+        line(r, false, "Envoi d'un fichier de 200 Mo (serveur local)", "préparation impossible");
+    }
+    let _ = std::fs::remove_file(&big);
+    idle(r, "au repos après le gros envoi");
+    let _ = writeln!(r);
+}
+
 pub fn run(hwnd: HWND, dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
     OUT.with(|o| *o.borrow_mut() = dir.to_path_buf());
     let mut r = String::new();
     let _ = writeln!(r, "ScreenApp {} : test automatique\n", env!("CARGO_PKG_VERSION"));
+    unsafe { memory_steps(&mut r, hwnd, dir) };
 
     // Lecture de l'écran.
     let t = std::time::Instant::now();
@@ -102,7 +279,7 @@ pub fn run(hwnd: HWND, dir: &Path) {
         (Dest::Dpaste, Kind::Text, "texte.txt", b"ScreenApp selftest".to_vec()),
     ] {
         let t = std::time::Instant::now();
-        let res = crate::upload::send(&dest, kind, name, &data, "");
+        let res = crate::upload::send(&dest, kind, name, &crate::upload::Data::Mem(data), "");
         let ms = t.elapsed().as_millis();
         match res {
             Ok(link) => line(&mut r, true, &format!("Envoi {}", dest.name()), &format!("{link} ({ms} ms)")),
@@ -110,7 +287,7 @@ pub fn run(hwnd: HWND, dir: &Path) {
         }
     }
     for dest in [Dest::Imgbb, Dest::Imgur] {
-        let res = crate::upload::send(&dest, Kind::Image, "selftest.png", &png, "");
+        let res = crate::upload::send(&dest, Kind::Image, "selftest.png", &crate::upload::Data::Mem(png.clone()), "");
         line(&mut r, res.is_err(), &format!("{} sans clé (doit refuser proprement)", dest.name()), &res.err().unwrap_or_else(|| "accepté ?".into()));
     }
 
@@ -118,9 +295,36 @@ pub fn run(hwnd: HWND, dir: &Path) {
     if let Some(img) = &full {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(std::ptr::null_mut(), 0, 1200, Some(overlay_timer)) };
         let t = std::time::Instant::now();
-        let res = crate::overlay::select_region(img, false);
-        let ok = res.is_none() && STEP.with(|s| s.get()) >= 4;
-        line(&mut r, ok, "Sélection de zone (barre, palette, fermeture)", &format!("fermée en {} ms", t.elapsed().as_millis()));
+        let res = crate::overlay::select_region(img.clone(), false);
+        let detail = same_as_source(&res, img);
+        let ok = detail.ends_with("identiques à l'écran") && STEP.with(|s| s.get()) >= 4;
+        line(&mut r, ok, "Sélection avec la barre (barre, palette, zone tracée)", &format!("{detail} ; fermée en {} ms", t.elapsed().as_millis()));
+        // Sélection classique : capture directe de la zone, sans la barre.
+        let mut c = crate::config::get();
+        c.capture_toolbar = false;
+        crate::config::set_current(c.clone());
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(std::ptr::null_mut(), 0, 800, Some(pick_timer)) };
+        let res = crate::overlay::select_region(img.clone(), false);
+        let detail = same_as_source(&res, img);
+        line(&mut r, detail.ends_with("identiques à l'écran"), "Sélection classique (zone tracée)", &detail);
+        c.capture_toolbar = true;
+        crate::config::set_current(c);
+    }
+
+    // Notifications : aperçu (2 tailles), icône standard, avertissement. Photo de l'écran après chacune.
+    unsafe {
+        crate::add_tray_icon(hwnd);
+        pump(800);
+        for (label, scale) in [("apercu-x2", 2), ("apercu-x1", 1), ("standard", 0)] {
+            crate::set_note_image(Some(sample(200, 120)));
+            let ok = crate::balloon(hwnd, &format!("Test {label}"), "ScreenApp", windows_sys::Win32::UI::Shell::NIIF_INFO, scale);
+            line(&mut r, ok, &format!("Notification {label}"), if ok { "acceptée par Windows" } else { "refusée" });
+            pump(3000);
+            save_screen(&format!("notification-{label}.png"));
+        }
+        crate::notify_always(hwnd, "Test avertissement", "ScreenApp");
+        pump(3000);
+        save_screen("notification-warning.png");
     }
 
     let _ = std::fs::write(dir.join("selftest.txt"), &r);

@@ -461,15 +461,33 @@ unsafe fn palette_key(hwnd: HWND, key: u16) -> bool {
     true
 }
 
-/// Assombrit des pixels BGRA (×0,4) ; boucle simple, rapide même sur deux grands écrans.
-fn darken(src: &[u8]) -> Vec<u8> {
-    let mut out = vec![255u8; src.len()];
+/// Assombrit des pixels BGRA (×0,4) de `src` dans `out` (même taille) : aucune mémoire en plus.
+fn darken_into(out: &mut [u8], src: &[u8]) {
     for (o, p) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
         o[0] = p[0] / 5 * 2;
         o[1] = p[1] / 5 * 2;
         o[2] = p[2] / 5 * 2;
+        o[3] = 255;
     }
-    out
+}
+
+/// L'écran capturé, lu directement dans le bitmap `bright` : il n'existe qu'une fois en mémoire.
+struct Src {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    bits: *const u8,
+}
+
+impl Src {
+    fn px(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize) }
+    }
+
+    fn crop(&self, x: i32, y: i32, w: i32, h: i32) -> Image {
+        crate::capture::crop_px(self.px(), (self.x, self.y, self.w, self.h), x, y, w, h)
+    }
 }
 
 fn union(a: RECT, b: RECT) -> RECT {
@@ -527,7 +545,7 @@ struct TextEdit {
 
 struct Edit {
     sel: RECT,
-    base: Image,   // pixels de la zone, sans annotation
+    base: Image,   // pixels de la zone, sans annotation (vide : tout l'écran, lu dans `Src`)
     comp: Surface, // zone + annotations
     shapes: Vec<Shape>,
     drawing: Option<Shape>,
@@ -541,11 +559,11 @@ enum Mode {
 }
 
 struct State {
-    full: *const Image,
+    full: Src,
     w: i32,
     h: i32,
     bright: Surface,
-    dim: Surface,
+    dim: Option<Surface>, // passé à l'édition en mode barre dès l'appui (même image)
     back: Surface,
     mode: Mode,
     cur: (i32, i32),
@@ -598,7 +616,7 @@ fn inside(r: &RECT, p: (i32, i32)) -> bool {
 }
 
 /// Affiche le sélecteur ; renvoie la zone choisie, annotations comprises.
-pub fn select_region(img: &Image, annotate: bool) -> Option<Image> {
+pub fn select_region(img: Image, annotate: bool) -> Option<Image> {
     select(img, annotate, false, None).0
 }
 
@@ -628,12 +646,13 @@ pub fn view_and_edit(orig: Image, mon: RECT, bg: [u8; 3], scale: f32) -> Option<
         px.copy_from_slice(std::slice::from_raw_parts(canvas.bits, n));
     }
     let img = Image { x: mon.left, y: mon.top, w: mw, h: mh, px };
-    select(&img, true, false, Some(View { orig, at, k })).0
+    select(img, true, false, Some(View { orig, at, k })).0
 }
 
 /// Sélection seule (pour le GIF) : renvoie le rectangle en coordonnées écran.
-pub fn select_rect(img: &Image) -> Option<RECT> {
-    select(img, false, true, None).1.map(|r| RECT { left: r.left + img.x, top: r.top + img.y, right: r.right + img.x, bottom: r.bottom + img.y })
+pub fn select_rect(img: Image) -> Option<RECT> {
+    let (ox, oy) = (img.x, img.y);
+    select(img, false, true, None).1.map(|r| RECT { left: r.left + ox, top: r.top + oy, right: r.right + ox, bottom: r.bottom + oy })
 }
 
 /// Couleur copiée avec la touche C pendant la sélection (0x00RRGGBB), le cas échéant.
@@ -645,7 +664,7 @@ thread_local! {
     static PICKED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-fn select(img: &Image, annotate: bool, rect_only: bool, view: Option<View>) -> (Option<Image>, Option<RECT>) {
+fn select(img: Image, annotate: bool, rect_only: bool, view: Option<View>) -> (Option<Image>, Option<RECT>) {
     unsafe {
         let hinst = GetModuleHandleW(null());
         let class = wide("ScreenAppOverlay");
@@ -660,19 +679,35 @@ fn select(img: &Image, annotate: bool, rect_only: bool, view: Option<View>) -> (
         };
         RegisterClassExW(&wc); // échoue sans conséquence si déjà enregistrée
 
+        // L'image passe dans les bitmaps affichés, puis sa copie est libérée : pendant la sélection,
+        // l'écran n'est en mémoire que 3 fois (clair, assombri, tampon de dessin).
+        let (ix, iy, iw, ih) = (img.x, img.y, img.w, img.h);
+        let bright = Surface::new(iw, ih, Some(&img.px));
+        let dim = Surface::new(iw, ih, Some(&img.px));
+        drop(img);
+        let back = Surface::new(iw, ih, None);
+        if bright.bits.is_null() || dim.bits.is_null() || back.bits.is_null() {
+            crate::log::line("Sélection : mémoire insuffisante pour afficher l'écran");
+            return (None, None);
+        }
         // Visionneuse : pas d'assombrissement, le fond reste celui de l'app.
-        let dim = if view.is_some() { img.px.clone() } else { darken(&img.px) };
+        if view.is_none() {
+            let len = (iw * ih * 4) as usize;
+            let d = std::slice::from_raw_parts_mut(dim.bits, len);
+            darken_into(d, std::slice::from_raw_parts(bright.bits, len));
+        }
+        let full = Src { x: ix, y: iy, w: iw, h: ih, bits: bright.bits };
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         let state = State {
-            full: img,
-            w: img.w,
-            h: img.h,
-            bright: Surface::new(img.w, img.h, Some(&img.px)),
-            dim: Surface::new(img.w, img.h, Some(&dim)),
-            back: Surface::new(img.w, img.h, None),
+            full,
+            w: iw,
+            h: ih,
+            bright,
+            dim: Some(dim),
+            back,
             mode: Mode::Select { anchor: None },
-            cur: (pt.x - img.x, pt.y - img.y),
+            cur: (pt.x - ix, pt.y - iy),
             tool: Tool::Rect,
             color: SWATCHES[0],
             palette_open: false,
@@ -693,11 +728,10 @@ fn select(img: &Image, annotate: bool, rect_only: bool, view: Option<View>) -> (
             studio: !rect_only && view.is_none() && crate::config::get().capture_toolbar,
             picking: true,
             anchor: None,
-            bar_at: monitor_at(pt, img),
+            bar_at: monitor_at(pt, (ix, iy, iw)),
             dirty: RECT { left: 0, top: 0, right: 0, bottom: 0 },
             view,
         };
-        drop(dim);
         STATE.with(|s| *s.borrow_mut() = Some(state));
 
         let hwnd = CreateWindowExW(
@@ -705,7 +739,7 @@ fn select(img: &Image, annotate: bool, rect_only: bool, view: Option<View>) -> (
             class.as_ptr(),
             wide("ScreenApp").as_ptr(),
             WS_POPUP,
-            img.x, img.y, img.w, img.h,
+            ix, iy, iw, ih,
             null_mut(), null_mut(), hinst, null(),
         );
         if !hwnd.is_null() {
@@ -717,10 +751,14 @@ fn select(img: &Image, annotate: bool, rect_only: bool, view: Option<View>) -> (
                 begin_edit(RECT { left: at.0, top: at.1, right: at.0 + dw, bottom: at.1 + dh });
             }
             if with(|st| st.studio).unwrap_or(false) {
-                begin_edit(RECT { left: 0, top: 0, right: img.w, bottom: img.h });
+                begin_edit(RECT { left: 0, top: 0, right: iw, bottom: ih });
                 with(|st| {
                     if let Mode::Edit(e) = &mut st.mode {
-                        e.dim = Some(dim_of(e));
+                        // Sans dessin, l'écran assombri de l'édition est celui de la sélection : on le reprend.
+                        e.dim = st.dim.take();
+                        if e.dim.is_none() {
+                            refresh_dim(e);
+                        }
                     }
                 });
             }
@@ -778,30 +816,37 @@ fn select(img: &Image, annotate: bool, rect_only: bool, view: Option<View>) -> (
 }
 
 /// Moniteur sous le curseur, en coordonnées de l'overlay : (x, y, largeur).
-unsafe fn monitor_at(pt: POINT, img: &Image) -> (i32, i32, i32) {
+unsafe fn monitor_at(pt: POINT, img: (i32, i32, i32)) -> (i32, i32, i32) {
     let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
     let mut mi: MONITORINFO = std::mem::zeroed();
     mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
     if GetMonitorInfoW(mon, &mut mi) != 0 {
         let r = mi.rcMonitor;
-        (r.left - img.x, r.top - img.y, r.right - r.left)
+        (r.left - img.0, r.top - img.1, r.right - r.left)
     } else {
-        (0, 0, img.w)
+        (0, 0, img.2)
     }
 }
 
 /// Image assombrie (fond hors sélection) à partir des pixels composés.
-unsafe fn dim_of(e: &Edit) -> Surface {
+/// Met à jour la version assombrie de l'image composée, dans son propre bitmap (créé une fois).
+unsafe fn refresh_dim(e: &mut Edit) {
     let len = (e.base.w * e.base.h * 4) as usize;
-    let src = std::slice::from_raw_parts(e.comp.bits, len);
-    Surface::new(e.base.w, e.base.h, Some(&darken(src)))
+    if e.dim.is_none() {
+        e.dim = Some(Surface::new(e.base.w, e.base.h, None));
+    }
+    if let Some(d) = &e.dim {
+        if !d.bits.is_null() && !e.comp.bits.is_null() {
+            darken_into(std::slice::from_raw_parts_mut(d.bits, len), std::slice::from_raw_parts(e.comp.bits, len));
+        }
+    }
 }
 
-/// Découpe la zone `r` dans l'image composée (annotations comprises).
+/// Découpe la zone `r` dans l'image composée (annotations comprises), sans la recopier en entier.
 unsafe fn crop_comp(e: &Edit, r: RECT) -> Image {
     let len = (e.base.w * e.base.h * 4) as usize;
-    let all = Image { x: e.base.x, y: e.base.y, w: e.base.w, h: e.base.h, px: std::slice::from_raw_parts(e.comp.bits, len).to_vec() };
-    all.crop(r.left - e.sel.left, r.top - e.sel.top, r.right - r.left, r.bottom - r.top)
+    let all = std::slice::from_raw_parts(e.comp.bits, len);
+    crate::capture::crop_px(all, (e.base.x, e.base.y, e.base.w, e.base.h), r.left - e.sel.left, r.top - e.sel.top, r.right - r.left, r.bottom - r.top)
 }
 
 /// Passe au premier plan même si un jeu plein écran a le focus
@@ -878,17 +923,24 @@ fn finish(result: Option<Image>) {
 /// Passe en mode édition sur la zone `sel`.
 unsafe fn begin_edit(sel: RECT) {
     with(|st| {
-        let full = &*st.full;
-        let base = full.crop(sel.left, sel.top, sel.right - sel.left, sel.bottom - sel.top);
-        let comp = Surface::new(base.w, base.h, Some(&base.px));
+        let full = &st.full;
+        // Tout l'écran (mode barre dès l'appui) : pas de copie, les pixels d'origine restent dans `Src`.
+        let whole = sel.left == 0 && sel.top == 0 && sel.right == full.w && sel.bottom == full.h;
+        let base = if whole {
+            Image { x: full.x, y: full.y, w: full.w, h: full.h, px: Vec::new() }
+        } else {
+            full.crop(sel.left, sel.top, sel.right - sel.left, sel.bottom - sel.top)
+        };
+        let comp = Surface::new(base.w, base.h, Some(if whole { full.px() } else { &base.px }));
         st.mode = Mode::Edit(Box::new(Edit { sel, base, comp, shapes: Vec::new(), drawing: None, text: None, dim: None }));
     });
 }
 
-unsafe fn rerender(e: &mut Edit) {
-    annotate::render(e.comp.dc, e.comp.bits, &e.base.px, e.base.w, e.base.h, (e.sel.left, e.sel.top), &e.shapes);
+unsafe fn rerender(e: &mut Edit, full: &Src) {
+    let base: &[u8] = if e.base.px.is_empty() { full.px() } else { &e.base.px };
+    annotate::render(e.comp.dc, e.comp.bits, base, e.base.w, e.base.h, (e.sel.left, e.sel.top), &e.shapes);
     if e.dim.is_some() {
-        e.dim = Some(dim_of(e));
+        refresh_dim(e);
     }
 }
 
@@ -915,7 +967,7 @@ unsafe fn validate(hwnd: HWND) {
     }
     let img = with(|st| match &mut st.mode {
         Mode::Edit(e) => {
-            rerender(e);
+            rerender(e, &st.full);
             let len = (e.base.w * e.base.h * 4) as usize;
             let px = std::slice::from_raw_parts(e.comp.bits, len).to_vec();
             Some(Image { x: e.base.x, y: e.base.y, w: e.base.w, h: e.base.h, px })
@@ -932,7 +984,7 @@ unsafe fn undo(hwnd: HWND) {
     with(|st| {
         if let Mode::Edit(e) = &mut st.mode {
             if e.shapes.pop().is_some() {
-                rerender(e);
+                rerender(e, &st.full);
             }
         }
     });
@@ -1004,7 +1056,7 @@ unsafe fn end_text(hwnd: HWND, keep: bool) {
                 // Petit décalage pour coller à la position du texte dans la zone de saisie.
                 let shape = Shape::Text { at: (t.at.0, t.at.1 + t.height / 8), text: buf, color: t.color, height: t.height };
                 e.shapes.push(shape);
-                rerender(e);
+                rerender(e, &st.full);
             }
         });
     }
@@ -1054,7 +1106,9 @@ unsafe fn paint(hwnd: HWND) {
         let p = ps.rcPaint;
         let saved_clip = SaveDC(b);
         IntersectClipRect(b, p.left, p.top, p.right, p.bottom);
-        BitBlt(b, p.left, p.top, p.right - p.left, p.bottom - p.top, st.dim.dc, p.left, p.top, SRCCOPY);
+        if let Some(d) = &st.dim {
+            BitBlt(b, p.left, p.top, p.right - p.left, p.bottom - p.top, d.dc, p.left, p.top, SRCCOPY);
+        }
         let accent = CreateSolidBrush(ACCENT);
 
         let sel = match &st.mode {
@@ -1178,7 +1232,7 @@ unsafe fn draw_hint(st: &State, b: HDC, text: &str) {
 }
 
 unsafe fn draw_loupe(st: &State, b: HDC) {
-    let full = &*st.full;
+    let full = &st.full;
     let (cx, cy) = st.cur;
     let n = 15; // pixels source
     let z = (8.0 * st.scale).round() as i32; // facteur de zoom
@@ -1211,7 +1265,7 @@ unsafe fn draw_loupe(st: &State, b: HDC) {
     DeleteObject(accent);
     // Couleur + position.
     let i = ((cy * full.w + cx) * 4) as usize;
-    let (pb, pg, pr) = if i + 2 < full.px.len() { (full.px[i], full.px[i + 1], full.px[i + 2]) } else { (0, 0, 0) };
+    let (pb, pg, pr) = if i + 2 < full.px().len() { (full.px()[i], full.px()[i + 1], full.px()[i + 2]) } else { (0, 0, 0) };
     let bg = CreateSolidBrush(0x00141719);
     let lr = RECT { left: x, top: y + size + 2, right: x + size, bottom: y + size + 2 + label_h };
     FillRect(b, &lr, bg);
@@ -1237,11 +1291,11 @@ unsafe fn on_lbutton_down(hwnd: HWND, p: (i32, i32)) {
     if with(|st| st.eyedrop).unwrap_or(false) {
         with(|st| {
             st.eyedrop = false;
-            let full = &*st.full;
+            let full = &st.full;
             let (x, y) = (p.0.clamp(0, full.w - 1), p.1.clamp(0, full.h - 1));
             let i = ((y * full.w + x) * 4) as usize;
-            if i + 2 < full.px.len() {
-                st.color = rgb(full.px[i + 2] as u32, full.px[i + 1] as u32, full.px[i] as u32);
+            if i + 2 < full.px().len() {
+                st.color = rgb(full.px()[i + 2] as u32, full.px()[i + 1] as u32, full.px()[i] as u32);
                 push_recent(st.color);
             }
             set_palette(st, true);
@@ -1314,7 +1368,7 @@ unsafe fn on_lbutton_up(hwnd: HWND) {
             }
             match &mut st.mode {
                 Mode::Edit(e) => {
-                    rerender(e);
+                    rerender(e, &st.full);
                     Some(crop_comp(e, r))
                 }
                 _ => None,
@@ -1342,7 +1396,7 @@ unsafe fn on_lbutton_up(hwnd: HWND) {
             if let Some(s) = e.drawing.take() {
                 if s.is_meaningful() {
                     e.shapes.push(s);
-                    rerender(e);
+                    rerender(e, &st.full);
                 }
             }
             None
@@ -1380,11 +1434,11 @@ unsafe fn on_key(hwnd: HWND, key: u16) {
     if selecting && key == b'C' as u16 && !ctrl {
         // Pipette : couleur du pixel sous le curseur.
         with(|st| {
-            let full = &*st.full;
+            let full = &st.full;
             let (x, y) = st.cur;
             let i = ((y * full.w + x) * 4) as usize;
-            if i + 2 < full.px.len() {
-                let (b, g, r) = (full.px[i] as u32, full.px[i + 1] as u32, full.px[i + 2] as u32);
+            if i + 2 < full.px().len() {
+                let (b, g, r) = (full.px()[i] as u32, full.px()[i + 1] as u32, full.px()[i + 2] as u32);
                 st.picked = Some((r << 16) | (g << 8) | b);
                 st.done = true;
             }
@@ -1532,6 +1586,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 }
 
 /// Test automatique (`--selftest`) : ouvre la palette de la sélection en cours.
+/// Test automatique : trace la zone `r` (coordonnées de l'image) comme à la souris, puis relâche.
+pub fn test_pick(r: RECT) {
+    unsafe {
+        let h = FindWindowW(wide("ScreenAppOverlay").as_ptr(), null());
+        if h.is_null() {
+            return;
+        }
+        with(|st| {
+            set_palette(st, false);
+            st.cur = (r.right - 1, r.bottom - 1);
+            st.anchor = Some((r.left, r.top));
+            if let Mode::Select { anchor } = &mut st.mode {
+                *anchor = Some((r.left, r.top));
+            }
+        });
+        on_lbutton_up(h);
+    }
+}
+
 pub fn test_open_palette() {
     with(|st| set_palette(st, true));
     unsafe {

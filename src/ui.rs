@@ -379,8 +379,20 @@ unsafe fn draw_viewer(p: &mut Painter, v: &mut Viewer, dpi: f32) {
             dpiX: 96.0,
             dpiY: 96.0,
         };
-        let size = D2D_SIZE_U { width: v.img.w as u32, height: v.img.h as u32 };
-        v.bmp = p.rt.CreateBitmap(size, Some(v.img.px.as_ptr() as _), v.img.w as u32 * 4, &props).ok();
+        if v.img.px.is_empty() {
+            if let Some(i) = crate::output::load_image(std::path::Path::new(&v.entry.path)) {
+                v.img = i;
+            }
+        }
+        if !v.img.px.is_empty() {
+            let size = D2D_SIZE_U { width: v.img.w as u32, height: v.img.h as u32 };
+            v.bmp = p.rt.CreateBitmap(size, Some(v.img.px.as_ptr() as _), v.img.w as u32 * 4, &props).ok();
+        }
+        if v.bmp.is_some() {
+            // L'image est maintenant dans le bitmap : les pixels ne sont pas gardés en double,
+            // ils sont relus depuis le fichier pour Modifier ou Copier.
+            v.img.px = Vec::new();
+        }
     }
     let (dw, dh) = (v.img.w as f32 * k, v.img.h as f32 * k);
     let (mx, my) = (((dw - c.w) / 2.0).max(0.0), ((dh - c.h) / 2.0).max(0.0));
@@ -450,9 +462,18 @@ unsafe fn open_viewer(e: &crate::history::Entry) {
     });
 }
 
+/// Pixels de l'image affichée (relus depuis le fichier s'ils ont été libérés après l'affichage).
+fn viewer_pixels(v: &Viewer) -> Option<crate::capture::Image> {
+    if v.img.px.is_empty() {
+        crate::output::load_image(std::path::Path::new(&v.entry.path))
+    } else {
+        Some(v.img.clone())
+    }
+}
+
 /// Modifier : l'éditeur s'ouvre par-dessus la zone de contenu de la fenêtre, sur le fond de l'app.
 unsafe fn edit_in_viewer(hwnd: HWND, main: HWND) {
-    let Some(Some((img, entry, format, dpi))) = with(|u| u.viewer.as_ref().map(|v| (v.img.clone(), v.entry.clone(), v.format, u.dpi))) else { return };
+    let Some(Some((img, entry, format, dpi))) = with(|u| u.viewer.as_ref().and_then(|v| viewer_pixels(v).map(|i| (i, v.entry.clone(), v.format, u.dpi)))) else { return };
     let s = dpi / 96.0;
     let mut tl = POINT { x: (SIDE_W * s) as i32, y: 0 };
     ClientToScreen(hwnd, &mut tl);
@@ -1050,12 +1071,42 @@ impl Painter<'_> {
     }
 }
 
+/// Rendu par la carte graphique (test automatique seulement, pour comparer la mémoire).
+static GPU_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn test_use_gpu(on: bool) {
+    GPU_RT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Test automatique : ouvre une page, et la visionneuse sur la première entrée de l'historique.
+pub fn test_open(main: HWND, page: Page, viewer: bool) {
+    open(main, Some(page));
+    if viewer {
+        if let Some(e) = crate::history::load().first().cloned() {
+            unsafe { open_viewer(&e) };
+        }
+    }
+    if let Some(h) = with(|u| u.hwnd) {
+        unsafe { InvalidateRect(h, null(), 0) };
+    }
+}
+
+/// Test automatique : ferme la fenêtre (tout est libéré).
+pub fn test_close() {
+    if let Some(h) = with(|u| u.hwnd) {
+        unsafe { DestroyWindow(h) };
+    }
+}
+
 unsafe fn ensure_target(u: &mut Ui) -> Option<ID2D1HwndRenderTarget> {
     if u.rt.is_none() {
         let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         GetClientRect(u.hwnd, &mut rc);
+        // Rendu logiciel : la fenêtre ne charge pas le pilote de la carte graphique, qui à lui seul
+        // occupe des dizaines de Mo (NVIDIA, AMD). Une fenêtre de réglages se dessine vite sans lui.
+        let gpu = GPU_RT.load(std::sync::atomic::Ordering::Relaxed);
         let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            r#type: if gpu { D2D1_RENDER_TARGET_TYPE_DEFAULT } else { D2D1_RENDER_TARGET_TYPE_SOFTWARE },
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_UNKNOWN, alphaMode: D2D1_ALPHA_MODE_UNKNOWN },
             dpiX: u.dpi,
             dpiY: u.dpi,
@@ -1872,7 +1923,7 @@ unsafe fn act(a: Act) {
             }
         }
         Act::ViewCopy => {
-            if let Some(Some(img)) = with(|u| u.viewer.as_ref().map(|v| v.img.clone())) {
+            if let Some(Some(img)) = with(|u| u.viewer.as_ref().and_then(viewer_pixels)) {
                 crate::output::copy_image(main, &img);
                 crate::notify_always_info("Image copiée", "Colle-la où tu veux avec Ctrl+V.");
             }

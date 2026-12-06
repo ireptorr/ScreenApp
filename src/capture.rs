@@ -18,17 +18,63 @@ pub struct Image {
 impl Image {
     /// Extrait un rectangle (coordonnées relatives à l'image).
     pub fn crop(&self, x: i32, y: i32, w: i32, h: i32) -> Image {
-        let x = x.clamp(0, self.w);
-        let y = y.clamp(0, self.h);
-        let w = w.min(self.w - x).max(0);
-        let h = h.min(self.h - y).max(0);
-        let mut px = Vec::with_capacity((w * h * 4) as usize);
-        for row in y..y + h {
-            let start = ((row * self.w + x) * 4) as usize;
-            px.extend_from_slice(&self.px[start..start + (w * 4) as usize]);
-        }
-        Image { x: self.x + x, y: self.y + y, w, h, px }
+        crop_px(&self.px, (self.x, self.y, self.w, self.h), x, y, w, h)
     }
+
+    /// Copie réduite qui tient dans `max_w` × `max_h` (jamais agrandie), moyenne de quelques échantillons
+    /// par pixel : rapide même sur une capture de plusieurs écrans.
+    pub fn fit(&self, max_w: i32, max_h: i32) -> Image {
+        let k = (max_w as f32 / self.w.max(1) as f32).min(max_h as f32 / self.h.max(1) as f32).min(1.0);
+        let (tw, th) = (((self.w as f32 * k).round() as i32).max(1), ((self.h as f32 * k).round() as i32).max(1));
+        if self.w <= 0 || self.h <= 0 || (tw == self.w && th == self.h) {
+            return self.clone();
+        }
+        let mut px = vec![0u8; (tw * th * 4) as usize];
+        for ty in 0..th {
+            let (y0, y1) = (ty * self.h / th, ((ty + 1) * self.h / th).max(ty * self.h / th + 1));
+            for tx in 0..tw {
+                let (x0, x1) = (tx * self.w / tw, ((tx + 1) * self.w / tw).max(tx * self.w / tw + 1));
+                // Au plus 4 × 4 échantillons par pixel.
+                let (sy, sx) = (((y1 - y0) / 4).max(1), ((x1 - x0) / 4).max(1));
+                let mut acc = [0u32; 3];
+                let mut n = 0u32;
+                let mut y = y0;
+                while y < y1 {
+                    let mut x = x0;
+                    while x < x1 {
+                        let i = ((y * self.w + x) * 4) as usize;
+                        acc[0] += self.px[i] as u32;
+                        acc[1] += self.px[i + 1] as u32;
+                        acc[2] += self.px[i + 2] as u32;
+                        n += 1;
+                        x += sx;
+                    }
+                    y += sy;
+                }
+                let o = ((ty * tw + tx) * 4) as usize;
+                px[o] = (acc[0] / n) as u8;
+                px[o + 1] = (acc[1] / n) as u8;
+                px[o + 2] = (acc[2] / n) as u8;
+                px[o + 3] = 255;
+            }
+        }
+        Image { x: 0, y: 0, w: tw, h: th, px }
+    }
+}
+
+/// Extrait un rectangle de pixels BGRA `px` (image placée en `at` = x, y, largeur, hauteur).
+pub fn crop_px(px: &[u8], at: (i32, i32, i32, i32), x: i32, y: i32, w: i32, h: i32) -> Image {
+    let (ox, oy, iw, ih) = at;
+    let x = x.clamp(0, iw);
+    let y = y.clamp(0, ih);
+    let w = w.min(iw - x).max(0);
+    let h = h.min(ih - y).max(0);
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for row in y..y + h {
+        let start = ((row * iw + x) * 4) as usize;
+        out.extend_from_slice(&px[start..start + (w * 4) as usize]);
+    }
+    Image { x: ox + x, y: oy + y, w, h, px: out }
 }
 
 pub fn bitmap_info(w: i32, h: i32) -> BITMAPINFO {

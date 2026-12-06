@@ -77,38 +77,7 @@ fn make_thumb(img: &crate::capture::Image) -> Option<String> {
     if img.w <= 0 || img.h <= 0 {
         return None;
     }
-    let k = (160.0 / img.w as f32).min(100.0 / img.h as f32).min(1.0);
-    let (tw, th) = (((img.w as f32 * k).round() as i32).max(1), ((img.h as f32 * k).round() as i32).max(1));
-    let mut px = vec![0u8; (tw * th * 4) as usize];
-    for ty in 0..th {
-        let (y0, y1) = (ty * img.h / th, ((ty + 1) * img.h / th).max(ty * img.h / th + 1));
-        for tx in 0..tw {
-            let (x0, x1) = (tx * img.w / tw, ((tx + 1) * img.w / tw).max(tx * img.w / tw + 1));
-            // Au plus 4 × 4 échantillons par pixel : rapide même sur de grandes captures.
-            let (sy, sx) = (((y1 - y0) / 4).max(1), ((x1 - x0) / 4).max(1));
-            let mut acc = [0u32; 3];
-            let mut n = 0u32;
-            let mut y = y0;
-            while y < y1 {
-                let mut x = x0;
-                while x < x1 {
-                    let i = ((y * img.w + x) * 4) as usize;
-                    acc[0] += img.px[i] as u32;
-                    acc[1] += img.px[i + 1] as u32;
-                    acc[2] += img.px[i + 2] as u32;
-                    n += 1;
-                    x += sx;
-                }
-                y += sy;
-            }
-            let o = ((ty * tw + tx) * 4) as usize;
-            px[o] = (acc[0] / n) as u8;
-            px[o + 1] = (acc[1] / n) as u8;
-            px[o + 2] = (acc[2] / n) as u8;
-            px[o + 3] = 255;
-        }
-    }
-    let small = crate::capture::Image { x: 0, y: 0, w: tw, h: th, px };
+    let small = img.fit(160, 100);
     let png = crate::output::encode_png(&small)?;
     let name = format!("{}.png", crate::output::file_name().replace("Capture_", ""));
     let name = unique(&name);
