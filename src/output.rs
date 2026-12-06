@@ -14,9 +14,9 @@ use windows_sys::Win32::UI::Shell::*;
 
 const CF_DIB: u32 = 8;
 
-/// Dossier des captures : Images\Captures (créé au besoin).
-pub fn captures_dir() -> PathBuf {
-    let mut dir = unsafe {
+/// Dossier proposé par défaut : Images\Captures.
+pub fn default_dir() -> PathBuf {
+    let base = unsafe {
         let mut p: windows_sys::core::PWSTR = null_mut();
         let ok = SHGetKnownFolderPath(&FOLDERID_Pictures, 0, null_mut(), &mut p) == 0;
         let path = if ok && !p.is_null() {
@@ -30,19 +30,20 @@ pub fn captures_dir() -> PathBuf {
         }
         path.map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
     };
-    dir.push("Captures");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+    base.join("Captures")
 }
 
-fn new_file_path() -> PathBuf {
+pub fn file_name() -> String {
     let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
     unsafe { GetLocalTime(&mut t) };
-    let base = format!(
+    format!(
         "Capture_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
-    );
-    let dir = captures_dir();
+    )
+}
+
+fn new_file_path(dir: &std::path::Path, base: &str) -> PathBuf {
+    let _ = std::fs::create_dir_all(dir);
     let mut path = dir.join(format!("{base}.png"));
     let mut n = 2;
     while path.exists() {
@@ -52,7 +53,7 @@ fn new_file_path() -> PathBuf {
     path
 }
 
-fn encode_png(img: &Image) -> Option<Vec<u8>> {
+pub fn encode_png(img: &Image) -> Option<Vec<u8>> {
     let mut rgb = Vec::with_capacity((img.w * img.h * 3) as usize);
     for p in img.px.chunks_exact(4) {
         rgb.extend_from_slice(&[p[2], p[1], p[0]]);
@@ -127,12 +128,66 @@ fn copy_to_clipboard(owner: HWND, img: &Image, png: Option<&[u8]>) -> bool {
     }
 }
 
-/// Enregistre la capture et la copie. Renvoie le chemin du fichier si l'enregistrement a marché.
-pub fn deliver(owner: HWND, img: &Image) -> Option<PathBuf> {
+/// Résultat d'une capture livrée.
+pub struct Delivered {
+    pub name: String,            // nom de base, sans extension
+    pub png: Option<Vec<u8>>,    // image encodée (pour l'envoi en ligne)
+    pub path: Option<PathBuf>,   // fichier enregistré, si demandé
+    pub save_error: bool,
+}
+
+/// Copie la capture et l'enregistre dans `folder` si fourni.
+pub fn deliver(owner: HWND, img: &Image, folder: Option<&str>) -> Delivered {
     let png = encode_png(img);
     copy_to_clipboard(owner, img, png.as_deref());
-    let png = png?;
-    let path = new_file_path();
-    std::fs::write(&path, png).ok()?;
-    Some(path)
+    let name = file_name();
+    let mut path = None;
+    let mut save_error = false;
+    if let (Some(dir), Some(data)) = (folder, png.as_ref()) {
+        let p = new_file_path(std::path::Path::new(dir), &name);
+        if std::fs::write(&p, data).is_ok() {
+            path = Some(p);
+        } else {
+            save_error = true;
+        }
+    }
+    Delivered { name, png, path, save_error }
+}
+
+/// Met du texte (un lien) dans le presse-papiers.
+pub fn copy_text(owner: HWND, text: &str) -> bool {
+    unsafe {
+        if OpenClipboard(owner) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let h = global_from(w.len() * 2, |buf| {
+            std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, buf.as_mut_ptr(), w.len() * 2)
+        });
+        let ok = !h.is_null() && !SetClipboardData(13 /* CF_UNICODETEXT */, h).is_null();
+        CloseClipboard();
+        ok
+    }
+}
+
+/// Lit le texte du presse-papiers.
+pub fn clipboard_text(owner: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(owner) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(13);
+        let mut out = None;
+        if !h.is_null() {
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() {
+                let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)));
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        out
+    }
 }

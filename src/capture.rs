@@ -41,38 +41,85 @@ pub fn bitmap_info(w: i32, h: i32) -> BITMAPINFO {
 }
 
 /// Capture l'ensemble des écrans tel qu'affiché.
+/// DXGI d'abord (fonctionne par-dessus les jeux), GDI pour ce que DXGI n'a pas pu lire.
 pub fn grab_virtual_screen() -> Option<Image> {
-    unsafe {
-        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        if w <= 0 || h <= 0 {
-            return None;
+    let (x, y, w, h) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let mut img = Image { x, y, w, h, px: vec![0u8; (w as usize) * (h as usize) * 4] };
+    for a in img.px.iter_mut().skip(3).step_by(4) {
+        *a = 255;
+    }
+    let (shots, failed) = crate::dxgi::grab_outputs();
+    if shots.is_empty() {
+        gdi_blit(&mut img, x, y, w, h)?;
+        return Some(img);
+    }
+    for s in &shots {
+        paste(&mut img, s.rect.left - x, s.rect.top - y, s.w, s.h, &s.px);
+    }
+    drop(shots);
+    for r in failed {
+        let _ = gdi_blit(&mut img, r.left, r.top, r.right - r.left, r.bottom - r.top);
+    }
+    Some(img)
+}
+
+/// Copie un bloc BGRA dans l'image, en coupant ce qui dépasse.
+fn paste(img: &mut Image, ox: i32, oy: i32, w: i32, h: i32, px: &[u8]) {
+    for row in 0..h {
+        let ty = oy + row;
+        if ty < 0 || ty >= img.h {
+            continue;
         }
+        let x0 = ox.max(0);
+        let x1 = (ox + w).min(img.w);
+        if x0 >= x1 {
+            return;
+        }
+        let src = ((row * w + (x0 - ox)) * 4) as usize;
+        let dst = ((ty * img.w + x0) * 4) as usize;
+        let n = ((x1 - x0) * 4) as usize;
+        img.px[dst..dst + n].copy_from_slice(&px[src..src + n]);
+    }
+}
+
+/// Capture GDI classique d'un rectangle du bureau (coordonnées écran) dans l'image.
+fn gdi_blit(img: &mut Image, sx: i32, sy: i32, w: i32, h: i32) -> Option<()> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    unsafe {
         let screen = GetDC(null_mut());
         let mem = CreateCompatibleDC(screen);
         let bi = bitmap_info(w, -h);
         let mut bits: *mut core::ffi::c_void = null_mut();
         let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        let mut result = None;
+        let mut ok = None;
         if !bmp.is_null() && !bits.is_null() {
             let old = SelectObject(mem, bmp);
             // CAPTUREBLT inclut les fenêtres en couches (menus, infobulles...).
-            if BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT) != 0 {
-                let len = (w as usize) * (h as usize) * 4;
-                let mut px = std::slice::from_raw_parts(bits as *const u8, len).to_vec();
-                // GDI laisse l'alpha à 0 : on rend l'image opaque.
+            if BitBlt(mem, 0, 0, w, h, screen, sx, sy, SRCCOPY | CAPTUREBLT) != 0 {
+                let mut px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
                 for a in px.iter_mut().skip(3).step_by(4) {
-                    *a = 255;
+                    *a = 255; // GDI laisse l'alpha à 0
                 }
-                result = Some(Image { x, y, w, h, px });
+                paste(img, sx - img.x, sy - img.y, w, h, &px);
+                ok = Some(());
             }
             SelectObject(mem, old);
             DeleteObject(bmp);
         }
         DeleteDC(mem);
         ReleaseDC(null_mut(), screen);
-        result
+        ok
     }
 }

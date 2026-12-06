@@ -93,6 +93,7 @@ struct State {
     hover: Option<Btn>,
     done: bool,
     result: Option<Image>,
+    annotate: bool,
 }
 
 thread_local! {
@@ -112,7 +113,7 @@ fn inside(r: &RECT, p: (i32, i32)) -> bool {
 }
 
 /// Affiche le sélecteur ; renvoie la zone choisie, annotations comprises.
-pub fn select_region(img: &Image) -> Option<Image> {
+pub fn select_region(img: &Image, annotate: bool) -> Option<Image> {
     unsafe {
         let hinst = GetModuleHandleW(null());
         let class = wide("CaptOverlay");
@@ -150,6 +151,7 @@ pub fn select_region(img: &Image) -> Option<Image> {
             hover: None,
             done: false,
             result: None,
+            annotate,
         };
         drop(dim);
         STATE.with(|s| *s.borrow_mut() = Some(state));
@@ -166,8 +168,7 @@ pub fn select_region(img: &Image) -> Option<Image> {
             let dpi = GetDpiForWindow(hwnd);
             with(|st| st.scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 });
             ShowWindow(hwnd, SW_SHOW);
-            SetForegroundWindow(hwnd);
-            SetFocus(hwnd);
+            force_foreground(hwnd);
             let mut msg: MSG = std::mem::zeroed();
             while !with(|st| st.done).unwrap_or(true) {
                 if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
@@ -194,6 +195,22 @@ pub fn select_region(img: &Image) -> Option<Image> {
             DestroyWindow(hwnd);
         }
         STATE.with(|s| s.borrow_mut().take())?.result
+    }
+}
+
+/// Passe au premier plan même si un jeu plein écran a le focus
+/// (Windows bloque normalement SetForegroundWindow dans ce cas).
+unsafe fn force_foreground(hwnd: HWND) {
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    let fg = GetForegroundWindow();
+    let fg_thread = if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, null_mut()) };
+    let me = GetCurrentThreadId();
+    let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, 1) != 0;
+    SetForegroundWindow(hwnd);
+    BringWindowToTop(hwnd);
+    SetFocus(hwnd);
+    if attached {
+        AttachThreadInput(me, fg_thread, 0);
     }
 }
 
@@ -479,6 +496,10 @@ unsafe fn on_lbutton_up(hwnd: HWND) {
     .flatten();
     if let Some(r) = to_edit {
         begin_edit(r);
+        // Sans outils de dessin : la sélection est capturée immédiatement.
+        if !with(|st| st.annotate).unwrap_or(true) {
+            validate(hwnd);
+        }
     }
     redraw(hwnd);
 }
@@ -585,13 +606,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 return brush as LRESULT;
             }
             DefWindowProcW(hwnd, msg, wp, lp)
-        }
-        WM_ACTIVATE => {
-            // Une autre fenêtre passe devant (Alt+Tab...) : on annule.
-            if loword(wp) == WA_INACTIVE as u32 {
-                finish(None);
-            }
-            0
         }
         WM_CLOSE => {
             finish(None);

@@ -2,29 +2,61 @@
 
 Outil de capture d'écran ultra léger pour Windows 10/11, inspiré de ShareX mais volontairement minimal.
 
-- Un seul `.exe` d'environ 360 Ko, aucune dépendance, aucune installation.
-- Rust + API Win32/GDI natives, sans framework graphique.
-- Rien à l'écran : juste une icône dans la zone de notification.
+- Un seul `.exe` d'environ 430 Ko, aucune dépendance, aucune installation.
+- Rust + API Windows natives (Win32/GDI, DXGI, WinHTTP), sans framework graphique.
+- Rien à l'écran : juste une icône dans la zone de notification. 0 % de CPU au repos.
+
+## Premier lancement
+
+Une fenêtre de bienvenue demande :
+- s'il faut **enregistrer les captures sur le PC** et dans quel dossier (décoché = presse-papiers seulement) ;
+- les **raccourcis clavier** (zone et écran entier) ;
+- si les outils de dessin s'ouvrent après la sélection, si une notification s'affiche ;
+- un **hébergement automatique** éventuel (Imgur, Catbox, Litterbox) : le lien est alors copié après l'envoi ;
+- le lancement au démarrage de Windows.
+
+Tout reste modifiable : clic droit sur l'icône > **Paramètres…**
+Les réglages sont dans `%APPDATA%\Capt\config.ini`.
 
 ## Utilisation
 
-| Action | Raccourci |
+| Action | Par défaut |
 |---|---|
 | Capturer une zone | `Impr. écran`, ou clic gauche sur l'icône |
 | Capturer l'écran entier (tous les moniteurs) | `Ctrl` + `Impr. écran` |
-| Annuler une sélection | `Échap` ou clic droit |
+| Annuler | `Échap` ou clic droit |
 
-Chaque capture est :
-1. copiée dans le presse-papiers (formats image classique et PNG, collable partout) ;
-2. enregistrée en PNG dans `Images\Captures`.
+### Outils de dessin (après la sélection)
 
-Une notification confirme la capture ; cliquer dessus ouvre l'image.
+| Outil | Touche |
+|---|---|
+| Rectangle, flèche, crayon, texte, surligneur, flou | `1` à `6` |
+| Changer de couleur | `C` |
+| Épaisseur / taille | molette |
+| Annuler le dernier trait | `Ctrl+Z` |
+| Valider | `Entrée`, `Ctrl+C`, double-clic ou ✓ |
+| Revenir à la sélection | clic droit |
 
-Clic droit sur l'icône : capturer, ouvrir le dossier des captures, lancer au démarrage de Windows, quitter.
+Chaque capture est copiée dans le presse-papiers (image classique + PNG), puis enregistrée et/ou envoyée selon les réglages.
 
-### Windows 11 : la touche Impr. écran ouvre l'Outil Capture ?
+### Envoyer vers… (clic droit sur l'icône)
 
-Désactive *Paramètres > Accessibilité > Clavier > Utiliser la touche Impr. écran pour ouvrir la capture d'écran*, puis relance Capt.
+- Dernière capture → Imgur (si un Client ID est réglé), Catbox, Litterbox (72 h)
+- Un fichier ou une vidéo → Catbox (200 Mo max) ou Litterbox (1 Go max, 72 h)
+- Texte du presse-papiers → paste.rs
+
+Le lien est copié dans le presse-papiers à la fin de l'envoi.
+
+Imgur demande un *Client ID* gratuit : https://api.imgur.com/oauth2/addclient (autorisation anonyme, sans callback).
+
+## Capture par-dessus les jeux
+
+- L'image est lue par **DXGI Desktop Duplication**, directement à la sortie du GPU : les jeux DirectX/Vulkan/OpenGL en plein écran ou en fenêtré ne donnent plus d'écran noir. GDI ne sert que de secours.
+- Les raccourcis passent par un **hook clavier bas niveau** sur un thread dédié : la touche est vue avant le jeu (et avant l'Outil Capture de Windows), puis avalée.
+- Limites honnêtes :
+  - un jeu lancé **en administrateur** ne laisse pas passer les touches vers une app normale : lance alors Capt en administrateur aussi ;
+  - les vieux jeux en **plein écran exclusif** (DirectX 9 surtout) peuvent se minimiser quand la sélection de zone s'ouvre ; l'image est déjà figée donc la capture marche, et `Ctrl+Impr. écran` (écran entier) ne vole jamais le focus ;
+  - le **contenu protégé** (Netflix, etc.) reste noir, et certains anti-triche peuvent bloquer la capture : c'est voulu par Windows / l'éditeur et ne se contourne pas.
 
 ## Compiler
 
