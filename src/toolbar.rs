@@ -118,15 +118,15 @@ pub struct Look {
 
 pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
     let s = |v: f32| (v * scale).round() as i32;
-    const BG: u32 = 0x00262626;
-    const FG: u32 = 0x00F0F0F0;
-    const ACCENT: u32 = 0x00F65C8B;
+    const BG: u32 = 0x00141719;
+    const FG: u32 = 0x00EAEEF1;
+    const ACCENT: u32 = 0x0042A9FC;
 
     let bg = CreateSolidBrush(BG);
-    let pen = CreatePen(PS_SOLID, 1, 0x00505050);
+    let pen = CreatePen(PS_SOLID, 1, 0x0025292D);
     let ob = SelectObject(dc, bg);
     let op = SelectObject(dc, pen);
-    let rad = s(10.0);
+    let rad = s(8.0);
     RoundRect(dc, l.bar.left, l.bar.top, l.bar.right, l.bar.bottom, rad, rad);
     SelectObject(dc, ob);
     SelectObject(dc, op);
@@ -139,11 +139,11 @@ pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
         if *b == Btn::Tool(look.tool) {
             fill(dc, &inner, ACCENT);
         } else if look.hover == Some(*b) {
-            fill(dc, &inner, 0x00404040);
+            fill(dc, &inner, 0x00262B30);
         }
         let m = s(9.0);
         let (x0, y0, x1, y1) = (r.left + m, r.top + m, r.right - m, r.bottom - m);
-        let fg = if *b == Btn::Undo && !look.can_undo { 0x00707070 } else { FG };
+        let fg = if *b == Btn::Tool(look.tool) { 0x000D141D } else if *b == Btn::Undo && !look.can_undo { 0x007E858A } else { FG };
         match b {
             Btn::Tool(Tool::Rect) => with_pen(dc, fg, lw, || {
                 Rectangle(dc, x0, y0 + s(2.0), x1, y1 - s(2.0));

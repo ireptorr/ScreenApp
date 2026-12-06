@@ -7,12 +7,14 @@ Outil de capture d'écran ultra léger pour Windows 10/11, inspiré de ShareX ma
 - La fenêtre de l'app n'existe que lorsqu'elle est ouverte : fermée, ScreenApp reste dans la zone de notification avec quelques Mo de RAM.
 - Rien à l'écran : juste une icône dans la zone de notification. 0 % de CPU au repos.
 
+<p align="center"><img src="https://github.com/ireptorr/capt/releases/latest/download/accueil.png" width="720"></p>
+
 ## Installation
 
 Lance `ScreenApp-Setup-x.y.z.exe` : l'app s'installe dans `%LOCALAPPDATA%\Programs\ScreenApp`, avec un raccourci dans le Menu Démarrer (et sur le Bureau si coché), le lancement au démarrage en option, et une désinstallation dans *Paramètres > Applications*.
 Les réglages vivent dans `%APPDATA%\ScreenApp\config.ini` et survivent aux mises à jour. Le journal de diagnostic est dans le même dossier (`screenapp.log`).
 
-Construire l'installateur (Linux) : `sudo apt install nsis`, puis `cd installer && makensis -DVERSION=0.5.0 screenapp.nsi` (résultat dans `dist/`).
+Construire l'installateur (Linux) : `sudo apt install nsis`, puis `cd installer && makensis -DVERSION=0.5.1 screenapp.nsi` (résultat dans `dist/`).
 
 ## Fenêtre de l'app
 
@@ -50,7 +52,7 @@ Une destination par type (images, fichiers et vidéos, texte), un bouton **Teste
 
 ### Publier une version
 
-Monter la version (Cargo.toml, res/screenapp.rc, res/screenapp.manifest, installer/screenapp.nsi), pousser, puis créer une release `vX.Y.Z` sur GitHub : l'action *Release* construit l'installateur et l'attache. L'app le propose ensuite via son bouton Mise à jour.
+Monter la version (Cargo.toml, res/screenapp.rc, res/screenapp.manifest, installer/screenapp.nsi), écrire `docs/releases/vX.Y.Z.md`, pousser sur `main`. L'action *Release* crée le tag et la release avec les notes, les captures de l'app et l'installateur. L'app la propose ensuite via son bouton Mise à jour.
 
 ### Envoyer vers… (clic droit sur l'icône)
 

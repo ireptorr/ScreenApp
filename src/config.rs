@@ -169,14 +169,6 @@ impl Config {
 }
 
 /// Touches proposées pour les raccourcis.
-pub fn key_choices() -> Vec<(String, u32)> {
-    let mut v = vec![("Impr. écran".to_string(), VK_SNAPSHOT as u32)];
-    v.extend((1..=12).map(|i| (format!("F{i}"), VK_F1 as u32 + i - 1)));
-    v.extend((b'A'..=b'Z').map(|c| ((c as char).to_string(), c as u32)));
-    v.extend((b'0'..=b'9').map(|c| ((c as char).to_string(), c as u32)));
-    v
-}
-
 pub fn hotkey_text(h: Hotkey) -> String {
     let mut s = String::new();
     if h.mods & MOD_CONTROL != 0 {
@@ -188,8 +180,73 @@ pub fn hotkey_text(h: Hotkey) -> String {
     if h.mods & MOD_SHIFT != 0 {
         s += "Maj+";
     }
-    let name = key_choices().into_iter().find(|(_, vk)| *vk == h.vk).map(|(n, _)| n).unwrap_or_else(|| "?".into());
-    s + &name
+    s + &key_name(h.vk)
+}
+
+/// Nom lisible d'une touche, en français, pour n'importe quelle touche du clavier.
+pub fn key_name(vk: u32) -> String {
+    let fixed = match vk {
+        0x2C => "Impr. écran",
+        0x2D => "Inser",
+        0x2E => "Suppr",
+        0x24 => "Début",
+        0x23 => "Fin",
+        0x21 => "Page préc.",
+        0x22 => "Page suiv.",
+        0x13 => "Pause",
+        0x91 => "Arrêt défil.",
+        0x90 => "Verr. num.",
+        0x14 => "Verr. maj.",
+        0x20 => "Espace",
+        0x0D => "Entrée",
+        0x09 => "Tab",
+        0x08 => "Retour arr.",
+        0x1B => "Échap",
+        0x25 => "←",
+        0x26 => "↑",
+        0x27 => "→",
+        0x28 => "↓",
+        0x5D => "Menu",
+        0x6A => "Pavé *",
+        0x6B => "Pavé +",
+        0x6D => "Pavé -",
+        0x6E => "Pavé ,",
+        0x6F => "Pavé /",
+        0xAD => "Muet",
+        0xAE => "Volume -",
+        0xAF => "Volume +",
+        0xB0 => "Piste suiv.",
+        0xB1 => "Piste préc.",
+        0xB3 => "Lecture/Pause",
+        _ => "",
+    };
+    if !fixed.is_empty() {
+        return fixed.to_string();
+    }
+    match vk {
+        0x30..=0x39 | 0x41..=0x5A => return (vk as u8 as char).to_string(),
+        0x60..=0x69 => return format!("Pavé {}", vk - 0x60),
+        0x70..=0x87 => return format!("F{}", vk - 0x6F),
+        _ => {}
+    }
+    // Autres touches (ponctuation selon la disposition du clavier…) : nom donné par Windows.
+    unsafe {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyNameTextW, MapVirtualKeyW, MAPVK_VK_TO_VSC};
+        let sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        if sc != 0 {
+            let mut buf = [0u16; 64];
+            let n = GetKeyNameTextW((sc << 16) as i32, buf.as_mut_ptr(), 64);
+            if n > 0 {
+                let t = String::from_utf16_lossy(&buf[..n as usize]);
+                let mut c = t.chars();
+                return match c.next() {
+                    Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                    None => t,
+                };
+            }
+        }
+    }
+    format!("Touche {vk}")
 }
 
 // ---- Réglages courants, partagés par toute l'app (thread UI unique) ----

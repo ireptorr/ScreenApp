@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const ACCENT: u32 = 0x00F65C8B;
+const ACCENT: u32 = 0x0042A9FC;
 
 /// DC mémoire + DIB section, libérés au drop.
 struct Surface {
@@ -424,11 +424,11 @@ unsafe fn paint(hwnd: HWND) {
                 let off = (16.0 * st.scale) as i32;
                 let hx = if x + off + sz.cx < st.w { x + off } else { x - off - sz.cx };
                 let hy = if y + off + sz.cy < st.h { y + off } else { y - off - sz.cy };
-                let bg = CreateSolidBrush(0x00261E1A);
+                let bg = CreateSolidBrush(0x00141719);
                 FillRect(b, &RECT { left: hx, top: hy, right: hx + sz.cx, bottom: hy + sz.cy + 4 }, bg);
                 DeleteObject(bg);
                 SetBkMode(b, TRANSPARENT as _);
-                SetTextColor(b, 0x00F5EEEC);
+                SetTextColor(b, 0x00EAEEF1);
                 TextOutW(b, hx, hy + 2, hint.as_ptr(), hint.len() as i32);
                 SelectObject(b, of);
                 DeleteObject(font);
@@ -468,7 +468,7 @@ unsafe fn paint(hwnd: HWND) {
             let lx = r.left.min(st.w - sz.cx).max(0);
             FillRect(b, &RECT { left: lx, top: ly, right: lx + sz.cx, bottom: ly + sz.cy }, accent);
             SetBkMode(b, TRANSPARENT as _);
-            SetTextColor(b, 0x00FFFFFF);
+            SetTextColor(b, 0x000D141D);
             TextOutW(b, lx, ly, label.as_ptr(), label.len() as i32);
             SelectObject(b, of);
             DeleteObject(font);
@@ -506,7 +506,7 @@ unsafe fn draw_loupe(st: &State, b: HDC) {
     SetStretchBltMode(b, COLORONCOLOR);
     StretchBlt(b, x, y, size, size, st.bright.dc, cx - n / 2, cy - n / 2, n, n, SRCCOPY);
     // Grille légère + pixel central.
-    let grid = CreateSolidBrush(0x00302020);
+    let grid = CreateSolidBrush(0x0025292D);
     for i in 1..n {
         FillRect(b, &RECT { left: x + i * z, top: y, right: x + i * z + 1, bottom: y + size }, grid);
         FillRect(b, &RECT { left: x, top: y + i * z, right: x + size, bottom: y + i * z + 1 }, grid);
@@ -522,7 +522,7 @@ unsafe fn draw_loupe(st: &State, b: HDC) {
     // Couleur + position.
     let i = ((cy * full.w + cx) * 4) as usize;
     let (pb, pg, pr) = if i + 2 < full.px.len() { (full.px[i], full.px[i + 1], full.px[i + 2]) } else { (0, 0, 0) };
-    let bg = CreateSolidBrush(0x00261E1A);
+    let bg = CreateSolidBrush(0x00141719);
     let lr = RECT { left: x, top: y + size + 2, right: x + size, bottom: y + size + 2 + label_h };
     FillRect(b, &lr, bg);
     DeleteObject(bg);
@@ -534,7 +534,7 @@ unsafe fn draw_loupe(st: &State, b: HDC) {
     let font = make_font((11.0 * st.scale) as i32 + 1, FW_NORMAL as i32, "Segoe UI");
     let of = SelectObject(b, font);
     SetBkMode(b, TRANSPARENT as _);
-    SetTextColor(b, 0x00F5EEEC);
+    SetTextColor(b, 0x00EAEEF1);
     let mut tr = RECT { left: lr.left + label_h, top: lr.top, right: lr.right, bottom: lr.bottom };
     let mut t = text.clone();
     DrawTextW(b, t.as_mut_ptr(), t.len() as i32, &mut tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT);

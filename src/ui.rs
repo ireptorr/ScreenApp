@@ -34,21 +34,29 @@ const fn rgb(hex: u32) -> D2D1_COLOR_F {
         a: 1.0,
     }
 }
-const BG: D2D1_COLOR_F = rgb(0x0E1016);
-const SIDEBAR: D2D1_COLOR_F = rgb(0x13151D);
-const CARD: D2D1_COLOR_F = rgb(0x181B25);
-const CARD_HOVER: D2D1_COLOR_F = rgb(0x1F2330);
-const STROKE: D2D1_COLOR_F = rgb(0x262A38);
-const TEXT: D2D1_COLOR_F = rgb(0xECEEF5);
-const MUTED: D2D1_COLOR_F = rgb(0x8B91A5);
-const ACCENT_A: D2D1_COLOR_F = rgb(0x8B5CF6); // violet
-const ACCENT_B: D2D1_COLOR_F = rgb(0x3B82F6); // bleu
-const ACCENT_C: D2D1_COLOR_F = rgb(0x22D3EE); // cyan
-const OFF: D2D1_COLOR_F = rgb(0x2A2F3D);
-const GOOD: D2D1_COLOR_F = rgb(0x34D399);
-const BG_COLORREF: u32 = 0x00160E0E; // BG en COLORREF (0x00BBGGRR) pour la barre de titre
-const FIELD_COLORREF: u32 = 0x00251B18;
-const TEXT_COLORREF: u32 = 0x00F5EEEC;
+// Direction « chambre noire » : graphite chaud, une seule couleur d'accent ambre
+// (la lampe inactinique), aucun dégradé. Valeurs OKLCH et contrastes : DESIGN.md.
+const BG: D2D1_COLOR_F = rgb(0x110F0D);
+const SIDEBAR: D2D1_COLOR_F = rgb(0x0D0B09);
+const CARD: D2D1_COLOR_F = rgb(0x191714);
+const CARD_HOVER: D2D1_COLOR_F = rgb(0x211D1A);
+const STROKE: D2D1_COLOR_F = rgb(0x2D2925);
+const FIELD: D2D1_COLOR_F = rgb(0x090806);
+const OFF: D2D1_COLOR_F = rgb(0x393530);
+const TEXT: D2D1_COLOR_F = rgb(0xF1EEEA);
+const MUTED: D2D1_COLOR_F = rgb(0xAFAAA3);
+const SUBTLE: D2D1_COLOR_F = rgb(0x8A857E);
+const ACCENT: D2D1_COLOR_F = rgb(0xFCA942);
+const ACCENT_HOVER: D2D1_COLOR_F = rgb(0xFEC077);
+const ON_ACCENT: D2D1_COLOR_F = rgb(0x1D140D);
+const ACCENT_SOFT: D2D1_COLOR_F = rgb(0x35220C);
+const GOOD: D2D1_COLOR_F = rgb(0x67D283);
+const DANGER: D2D1_COLOR_F = rgb(0xF66D67);
+const BG_COLORREF: u32 = 0x000D0F11; // BG en COLORREF (0x00BBGGRR) pour la barre de titre
+const FIELD_COLORREF: u32 = 0x00060809;
+const TEXT_COLORREF: u32 = 0x00EAEEF1;
+const R_CTRL: f32 = 6.0; // rayon des contrôles
+const R_CARD: f32 = 8.0; // rayon des cartes
 
 const WIN_W: f32 = 900.0;
 const WIN_H: f32 = 600.0;
@@ -148,6 +156,10 @@ struct Fonts {
     body: IDWriteTextFormat,
     body_bold: IDWriteTextFormat,
     small: IDWriteTextFormat,
+    label: IDWriteTextFormat,
+    key: IDWriteTextFormat,
+    body_wrap: IDWriteTextFormat,
+    small_wrap: IDWriteTextFormat,
     icon: IDWriteTextFormat,
     icon_big: IDWriteTextFormat,
     brand: IDWriteTextFormat,
@@ -306,36 +318,58 @@ unsafe fn size_window(hwnd: HWND, dpi: f32, center: bool) {
 }
 
 unsafe fn make_fonts(dw: &IDWriteFactory) -> Option<Fonts> {
-    let ui = PCWSTR(wide("Segoe UI").leak().as_ptr());
     let loc = PCWSTR(wide("fr-fr").leak().as_ptr());
-    // Segoe Fluent Icons (Windows 11), sinon Segoe MDL2 Assets (Windows 10).
     let mut coll = None;
     let _ = dw.GetSystemFontCollection(&mut coll, false);
-    let mut icon_name = "Segoe MDL2 Assets";
-    if let Some(c) = &coll {
+    let has = |name: &str| -> bool {
+        let Some(c) = &coll else { return false };
         let mut idx = 0u32;
         let mut exists = windows::Win32::Foundation::BOOL(0);
-        let name = wide("Segoe Fluent Icons");
-        if c.FindFamilyName(PCWSTR(name.as_ptr()), &mut idx, &mut exists).is_ok() && exists.as_bool() {
-            icon_name = "Segoe Fluent Icons";
-        }
-    }
+        let n = wide(name);
+        c.FindFamilyName(PCWSTR(n.as_ptr()), &mut idx, &mut exists).is_ok() && exists.as_bool()
+    };
+    // Segoe UI Variable (Windows 11) : texte et titres optiquement ajustés ; sinon Segoe UI.
+    let (text_name, disp_name) = if has("Segoe UI Variable Text") {
+        ("Segoe UI Variable Text", "Segoe UI Variable Display")
+    } else {
+        ("Segoe UI", "Segoe UI")
+    };
+    // Segoe Fluent Icons (Windows 11), sinon Segoe MDL2 Assets (Windows 10).
+    let icon_name = if has("Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" };
+    let ui = PCWSTR(wide(text_name).leak().as_ptr());
+    let disp = PCWSTR(wide(disp_name).leak().as_ptr());
     let icon = PCWSTR(wide(icon_name).leak().as_ptr());
+    // Une ligne : jamais de retour à la ligne, « … » si le texte ne tient pas.
     let mk = |fam: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32| -> Option<IDWriteTextFormat> {
         let f = dw.CreateTextFormat(fam, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, loc).ok()?;
-        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        if let Ok(sign) = dw.CreateEllipsisTrimmingSign(&f) {
+            let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+            let _ = f.SetTrimming(&t, &sign);
+        }
+        Some(f)
+    };
+    // Paragraphe : retour à la ligne, aligné en haut.
+    let mk_wrap = |fam: PCWSTR, size: f32| -> Option<IDWriteTextFormat> {
+        let f = dw.CreateTextFormat(fam, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, loc).ok()?;
+        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         Some(f)
     };
     Some(Fonts {
-        title: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 26.0)?,
-        h2: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0)?,
+        title: mk(disp, DWRITE_FONT_WEIGHT_SEMI_BOLD, 24.0)?,
+        h2: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5)?,
         body: mk(ui, DWRITE_FONT_WEIGHT_NORMAL, 13.5)?,
         body_bold: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5)?,
         small: mk(ui, DWRITE_FONT_WEIGHT_NORMAL, 12.0)?,
+        label: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0)?,
+        key: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0)?,
+        body_wrap: mk_wrap(ui, 13.5)?,
+        small_wrap: mk_wrap(ui, 12.0)?,
         icon: mk(icon, DWRITE_FONT_WEIGHT_NORMAL, 16.0)?,
-        icon_big: mk(icon, DWRITE_FONT_WEIGHT_NORMAL, 26.0)?,
-        brand: mk(ui, DWRITE_FONT_WEIGHT_BOLD, 18.0)?,
+        icon_big: mk(icon, DWRITE_FONT_WEIGHT_NORMAL, 20.0)?,
+        brand: mk(disp, DWRITE_FONT_WEIGHT_SEMI_BOLD, 17.0)?,
     })
 }
 
@@ -374,28 +408,10 @@ impl Painter<'_> {
         self.rt.CreateSolidColorBrush(&c, None).ok()
     }
 
-    unsafe fn gradient(&self, r: R, a: D2D1_COLOR_F, b: D2D1_COLOR_F) -> Option<ID2D1Brush> {
-        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: a }, D2D1_GRADIENT_STOP { position: 1.0, color: b }];
-        let coll = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
-        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: D2D_POINT_2F { x: r.x, y: r.y },
-            endPoint: D2D_POINT_2F { x: r.x + r.w, y: r.y + r.h },
-        };
-        let br = self.rt.CreateLinearGradientBrush(&props, None, &coll).ok()?;
-        Some(br.into())
-    }
-
     unsafe fn fill(&self, r: R, radius: f32, c: D2D1_COLOR_F) {
         if let Some(b) = self.brush(c) {
             let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
             self.rt.FillRoundedRectangle(&rr, &b);
-        }
-    }
-
-    unsafe fn fill_grad(&self, r: R, radius: f32, a: D2D1_COLOR_F, b: D2D1_COLOR_F) {
-        if let Some(br) = self.gradient(r, a, b) {
-            let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
-            self.rt.FillRoundedRectangle(&rr, &br);
         }
     }
 
@@ -431,96 +447,145 @@ impl Painter<'_> {
         self.hover == Some(a)
     }
 
-    /// Logo dessiné en vectoriel : carré arrondi dégradé + viseur.
+    /// Logo : carré graphite, viseur ambre (mêmes formes que l'icône de l'app).
     unsafe fn logo(&self, r: R) {
-        self.fill_grad(r, r.w * 0.24, ACCENT_A, ACCENT_C);
-        let Some(white) = self.brush(rgb(0xFFFFFF)) else { return };
+        self.fill(r, r.w * 0.22, rgb(0x24201C));
+        self.stroke(r, r.w * 0.22, rgb(0x3A342D), 1.0);
+        let Some(amber) = self.brush(ACCENT) else { return };
         let s = r.w;
-        let m = s * 0.25;
-        let l = s * 0.18;
-        let t = s * 0.075;
+        let m = s * 0.24;
+        let l = s * 0.17;
+        let t = (s * 0.062).max(2.0);
         let style = self.rt.GetFactory().ok().and_then(|f| {
             let p = D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                lineJoin: D2D1_LINE_JOIN_ROUND,
+                startCap: D2D1_CAP_STYLE_SQUARE,
+                endCap: D2D1_CAP_STYLE_SQUARE,
+                lineJoin: D2D1_LINE_JOIN_MITER,
                 ..Default::default()
             };
             f.CreateStrokeStyle(&p, None).ok()
         });
         let pt = |x: f32, y: f32| D2D_POINT_2F { x: r.x + x, y: r.y + y };
         for (x, y, dx, dy) in [(m, m, 1.0, 1.0), (s - m, m, -1.0, 1.0), (m, s - m, 1.0, -1.0), (s - m, s - m, -1.0, -1.0)] {
-            self.rt.DrawLine(pt(x, y), pt(x + dx * l, y), &white, t, style.as_ref());
-            self.rt.DrawLine(pt(x, y), pt(x, y + dy * l), &white, t, style.as_ref());
+            self.rt.DrawLine(pt(x, y), pt(x + dx * l, y), &amber, t, style.as_ref());
+            self.rt.DrawLine(pt(x, y), pt(x, y + dy * l), &amber, t, style.as_ref());
         }
-        let e = D2D1_ELLIPSE { point: pt(s / 2.0, s / 2.0), radiusX: s * 0.09, radiusY: s * 0.09 };
-        self.rt.FillEllipse(&e, &white);
+        if let Some(light) = self.brush(TEXT) {
+            let e = D2D1_ELLIPSE { point: pt(s / 2.0, s / 2.0), radiusX: s * 0.075, radiusY: s * 0.075 };
+            self.rt.FillEllipse(&e, &light);
+        }
     }
 
     unsafe fn toggle(&mut self, r: R, on: bool, a: Act) {
         let hov = self.hit(r, a);
-        let track = R::new(r.x + r.w - 44.0, r.y + (r.h - 24.0) / 2.0, 44.0, 24.0);
+        let track = R::new(r.x + r.w - 40.0, r.y + (r.h - 22.0) / 2.0, 40.0, 22.0);
         if on {
-            self.fill_grad(track, 12.0, ACCENT_A, ACCENT_B);
+            self.fill(track, 11.0, if hov { ACCENT_HOVER } else { ACCENT });
         } else {
-            self.fill(track, 12.0, if hov { rgb(0x343A4B) } else { OFF });
+            self.fill(track, 11.0, FIELD);
+            self.stroke(track, 11.0, if hov { SUBTLE } else { OFF }, 1.0);
         }
-        let kx = if on { track.x + track.w - 12.0 } else { track.x + 12.0 };
-        if let Some(b) = self.brush(rgb(0xFFFFFF)) {
-            let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: kx, y: track.y + 12.0 }, radiusX: 8.0, radiusY: 8.0 };
+        let kx = if on { track.x + track.w - 11.0 } else { track.x + 11.0 };
+        if let Some(b) = self.brush(if on { ON_ACCENT } else { MUTED }) {
+            let rad = if on { 7.0 } else { 6.0 };
+            let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: kx, y: track.y + 11.0 }, radiusX: rad, radiusY: rad };
             self.rt.FillEllipse(&e, &b);
         }
     }
 
     unsafe fn button(&mut self, r: R, label: &str, icon: Option<&str>, primary: bool, a: Act) {
         let hov = self.hit(r, a);
+        let fg = if primary { ON_ACCENT } else { TEXT };
         if primary {
-            self.fill_grad(r, 9.0, if hov { rgb(0x9D74FF) } else { ACCENT_A }, if hov { rgb(0x5B9BFF) } else { ACCENT_B });
+            self.fill(r, R_CTRL, if hov { ACCENT_HOVER } else { ACCENT });
         } else {
-            self.fill(r, 9.0, if hov { rgb(0x2A2F3F) } else { rgb(0x222634) });
-            self.stroke(r, 9.0, STROKE, 1.0);
+            self.fill(r, R_CTRL, if hov { CARD_HOVER } else { CARD });
+            self.stroke(r, R_CTRL, if hov { OFF } else { STROKE }, 1.0);
         }
         match icon {
             Some(ic) => {
-                let iw = 18.0;
-                let tw = label.chars().count() as f32 * 7.2;
+                let iw = 16.0;
+                let tw = self.measure(label, &self.f.body_bold);
                 let total = iw + 8.0 + tw;
-                let x0 = r.x + (r.w - total) / 2.0;
-                self.center(ic, &self.f.icon, R::new(x0, r.y, iw, r.h), TEXT);
-                self.left(label, &self.f.body_bold, R::new(x0 + iw + 8.0, r.y, r.w, r.h), TEXT);
+                let x0 = r.x + ((r.w - total) / 2.0).max(8.0);
+                self.center(ic, &self.f.icon, R::new(x0, r.y, iw, r.h), fg);
+                self.left(label, &self.f.body_bold, R::new(x0 + iw + 8.0, r.y, r.w - (x0 - r.x) - iw - 12.0, r.h), fg);
             }
-            None => self.center(label, &self.f.body_bold, r, TEXT),
+            None => self.center(label, &self.f.body_bold, r.inset(8.0, 0.0), fg),
+        }
+    }
+
+    /// Largeur réelle d'un texte (DirectWrite), pour centrer et ajuster.
+    unsafe fn measure(&self, s: &str, fmt: &IDWriteTextFormat) -> f32 {
+        let Ok(fac) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else {
+            return s.chars().count() as f32 * 7.0;
+        };
+        match fac.CreateTextLayout(&w(s), fmt, 10000.0, 100.0) {
+            Ok(l) => {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                if l.GetMetrics(&mut m).is_ok() {
+                    m.widthIncludingTrailingWhitespace
+                } else {
+                    s.chars().count() as f32 * 7.0
+                }
+            }
+            Err(_) => s.chars().count() as f32 * 7.0,
         }
     }
 
     unsafe fn card(&self, r: R) {
-        self.fill(r, 14.0, CARD);
-        self.stroke(r, 14.0, STROKE, 1.0);
+        self.fill(r, R_CARD, CARD);
+        self.stroke(r, R_CARD, STROKE, 1.0);
     }
 
     /// Ligne de réglage : titre + description à gauche, contrôle à droite.
     unsafe fn row_text(&self, r: R, title: &str, desc: &str) {
         self.left(title, &self.f.body_bold, R::new(r.x, r.y + 10.0, r.w - 70.0, 20.0), TEXT);
-        self.left(desc, &self.f.small, R::new(r.x, r.y + 30.0, r.w - 70.0, 34.0), MUTED);
+        self.left(desc, &self.f.small_wrap, R::new(r.x, r.y + 31.0, r.w - 70.0, 34.0), MUTED);
     }
 
     unsafe fn separator(&self, x: f32, y: f32, wdt: f32) {
         self.fill(R::new(x, y, wdt, 1.0), 0.0, STROKE);
     }
 
+    /// Libellé de section en petites capitales.
+    unsafe fn section(&self, label: &str, r: R) {
+        self.left(&label.to_uppercase(), &self.f.label, r, SUBTLE);
+    }
+
     unsafe fn chip(&mut self, r: R, label: &str, active: bool, a: Act) {
         let hov = self.hit(r, a);
         if active {
-            self.fill(r, 8.0, rgb(0x1E2240));
-            if let Some(br) = self.gradient(r, ACCENT_A, ACCENT_C) {
-                let rr = D2D1_ROUNDED_RECT { rect: r.inset(1.0, 1.0).d2d(), radiusX: 8.0, radiusY: 8.0 };
-                self.rt.DrawRoundedRectangle(&rr, &br, 2.0, None);
-            }
+            self.fill(r, R_CTRL, ACCENT_SOFT);
+            self.stroke(r, R_CTRL, ACCENT, 1.0);
         } else {
-            self.fill(r, 8.0, if hov { rgb(0x2A2F3F) } else { rgb(0x222634) });
-            self.stroke(r, 8.0, STROKE, 1.0);
+            self.fill(r, R_CTRL, if hov { CARD_HOVER } else { FIELD });
+            self.stroke(r, R_CTRL, if hov { OFF } else { STROKE }, 1.0);
         }
-        self.center(label, &self.f.body_bold, r, if active { ACCENT_C } else { TEXT });
+        self.center(label, &self.f.body_bold, r.inset(8.0, 0.0), if active { ACCENT } else { TEXT });
+    }
+
+    /// Touches dessinées comme sur un clavier (« Ctrl » « Impr. écran »), alignées à droite de r.
+    unsafe fn keycaps(&self, r: R, text: &str) {
+        let parts: Vec<&str> = text.split('+').filter(|p| !p.is_empty()).collect();
+        let h = 24.0;
+        let y = r.y + (r.h - h) / 2.0;
+        let widths: Vec<f32> = parts.iter().map(|p| self.measure(p, &self.f.key) + 16.0).collect();
+        let total: f32 = widths.iter().sum::<f32>() + 6.0 * (parts.len().saturating_sub(1)) as f32;
+        if total > r.w {
+            // Pas la place : texte simple aligné à droite.
+            self.text(text, &self.f.key, r, MUTED, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            return;
+        }
+        let mut x = r.x + r.w - total;
+        for (p, wd) in parts.iter().zip(widths) {
+            let k = R::new(x, y, wd, h);
+            self.fill(R::new(k.x, k.y + 2.0, k.w, k.h), 5.0, rgb(0x050403)); // ombre basse de la touche
+            self.fill(k, 5.0, rgb(0x26221E));
+            self.stroke(k, 5.0, rgb(0x3A342D), 1.0);
+            self.center(p, &self.f.key, k, TEXT);
+            x += wd + 6.0;
+        }
     }
 }
 
@@ -582,16 +647,16 @@ unsafe fn render(u: &mut Ui) {
 }
 
 unsafe fn page_header(p: &Painter, r: R, title: &str, subtitle: &str) {
-    p.left(title, &p.f.title, R::new(r.x, 30.0, r.w, 40.0), TEXT);
-    p.left(subtitle, &p.f.body, R::new(r.x, 70.0, r.w, 22.0), MUTED);
+    p.left(title, &p.f.title, R::new(r.x, 28.0, r.w, 36.0), TEXT);
+    p.left(subtitle, &p.f.body, R::new(r.x, 64.0, r.w, 22.0), MUTED);
 }
 
 unsafe fn draw_sidebar(p: &mut Painter, page: Page, c: &config::Config) {
     p.fill(R::new(0.0, 0.0, SIDE_W, WIN_H), 0.0, SIDEBAR);
     p.fill(R::new(SIDE_W - 1.0, 0.0, 1.0, WIN_H), 0.0, STROKE);
-    p.logo(R::new(22.0, 24.0, 40.0, 40.0));
-    p.left("ScreenApp", &p.f.brand, R::new(74.0, 24.0, 150.0, 24.0), TEXT);
-    p.left(concat!("v", env!("CARGO_PKG_VERSION")), &p.f.small, R::new(74.0, 46.0, 150.0, 18.0), MUTED);
+    p.logo(R::new(20.0, 24.0, 34.0, 34.0));
+    p.left("ScreenApp", &p.f.brand, R::new(66.0, 22.0, 150.0, 22.0), TEXT);
+    p.left(concat!("v", env!("CARGO_PKG_VERSION")), &p.f.small, R::new(66.0, 42.0, 150.0, 18.0), SUBTLE);
 
     let items = [
         (Page::Home, IC_HOME, "Accueil"),
@@ -601,130 +666,130 @@ unsafe fn draw_sidebar(p: &mut Painter, page: Page, c: &config::Config) {
         (Page::History, IC_HISTORY, "Historique"),
         (Page::About, IC_INFO, "À propos"),
     ];
-    let mut y = 96.0;
+    let mut y = 88.0;
     for (pg, ic, label) in items {
-        let r = R::new(12.0, y, SIDE_W - 24.0, 40.0);
+        let r = R::new(10.0, y, SIDE_W - 20.0, 36.0);
         let hov = p.hit(r, Act::Nav(pg));
-        if pg == page {
-            p.fill(r, 9.0, rgb(0x222638));
-            p.fill_grad(R::new(r.x, r.y + 10.0, 3.0, 20.0), 1.5, ACCENT_A, ACCENT_C);
+        let sel = pg == page;
+        if sel {
+            p.fill(r, R_CTRL, CARD);
+            p.fill(R::new(r.x, r.y + 9.0, 2.0, 18.0), 1.0, ACCENT);
         } else if hov {
-            p.fill(r, 9.0, rgb(0x1B1E29));
+            p.fill(r, R_CTRL, rgb(0x15130F));
         }
-        let col = if pg == page { TEXT } else { rgb(0xB4B9C9) };
-        p.center(ic, &p.f.icon, R::new(r.x + 10.0, r.y, 24.0, r.h), if pg == page { ACCENT_C } else { col });
-        p.left(label, &p.f.body_bold, R::new(r.x + 44.0, r.y, r.w - 50.0, r.h), col);
-        y += 44.0;
+        let col = if sel { TEXT } else if hov { TEXT } else { MUTED };
+        p.center(ic, &p.f.icon, R::new(r.x + 12.0, r.y, 20.0, r.h), if sel { ACCENT } else { col });
+        p.left(label, if sel { &p.f.body_bold } else { &p.f.body }, R::new(r.x + 42.0, r.y, r.w - 48.0, r.h), col);
+        y += 40.0;
     }
 
-    // Mise à jour disponible : bandeau cliquable au-dessus de l'état.
+    // Mise à jour disponible : ligne cliquable au-dessus de l'état.
     if let crate::update::Status::Available { version, .. } = crate::update_status() {
-        let ur = R::new(12.0, WIN_H - 118.0, SIDE_W - 24.0, 44.0);
+        let ur = R::new(10.0, WIN_H - 112.0, SIDE_W - 20.0, 44.0);
         let hov = p.hit(ur, Act::Nav(Page::About));
-        p.fill_grad(ur, 10.0, if hov { rgb(0x9D74FF) } else { ACCENT_A }, if hov { rgb(0x5B9BFF) } else { ACCENT_B });
-        p.center(IC_UPLOAD, &p.f.icon, R::new(ur.x + 8.0, ur.y, 24.0, ur.h), TEXT);
-        p.left("Mise à jour dispo", &p.f.body_bold, R::new(ur.x + 38.0, ur.y + 4.0, ur.w - 40.0, 20.0), TEXT);
-        p.left(&format!("Version {version}"), &p.f.small, R::new(ur.x + 38.0, ur.y + 22.0, ur.w - 40.0, 18.0), rgb(0xE6E0FF));
+        p.fill(ur, R_CTRL, if hov { rgb(0x422A0F) } else { ACCENT_SOFT });
+        p.stroke(ur, R_CTRL, ACCENT, 1.0);
+        p.center(IC_UPLOAD, &p.f.icon, R::new(ur.x + 10.0, ur.y, 22.0, ur.h), ACCENT);
+        p.left("Mise à jour", &p.f.body_bold, R::new(ur.x + 40.0, ur.y + 4.0, ur.w - 44.0, 20.0), TEXT);
+        p.left(&format!("Version {version} prête"), &p.f.small, R::new(ur.x + 40.0, ur.y + 22.0, ur.w - 44.0, 18.0), ACCENT);
     }
 
     // État en bas du menu.
-    let r = R::new(12.0, WIN_H - 64.0, SIDE_W - 24.0, 44.0);
-    p.fill(r, 10.0, rgb(0x181B25));
+    let r = R::new(10.0, WIN_H - 58.0, SIDE_W - 20.0, 40.0);
+    p.separator(r.x, r.y - 8.0, r.w);
     if let Some(b) = p.brush(GOOD) {
-        let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: r.x + 18.0, y: r.y + 22.0 }, radiusX: 4.0, radiusY: 4.0 };
+        let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: r.x + 14.0, y: r.y + 20.0 }, radiusX: 3.5, radiusY: 3.5 };
         p.rt.FillEllipse(&e, &b);
     }
-    p.left("Prête", &p.f.body_bold, R::new(r.x + 32.0, r.y + 4.0, r.w - 36.0, 20.0), TEXT);
-    p.left(&config::hotkey_text(c.hk_region), &p.f.small, R::new(r.x + 32.0, r.y + 22.0, r.w - 36.0, 18.0), MUTED);
+    p.left("Prête", &p.f.body_bold, R::new(r.x + 28.0, r.y, 60.0, r.h), TEXT);
+    p.keycaps(R::new(r.x + 80.0, r.y, r.w - 84.0, r.h), &config::hotkey_text(c.hk_region));
 }
 
 unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
-    let mut y = 30.0;
+    let mut y;
     if !c.welcome_done {
-        // Bandeau de bienvenue (premier lancement).
-        let b = R::new(r.x, y, r.w, 132.0);
-        p.fill_grad(b, 16.0, rgb(0x2A1F5C), rgb(0x10325C));
-        p.stroke(b, 16.0, rgb(0x3B3470), 1.0);
-        p.left("Bienvenue dans ScreenApp 👋", &p.f.title, R::new(b.x + 24.0, b.y + 16.0, b.w - 48.0, 36.0), TEXT);
+        // Premier lancement : une carte sobre, l'accent ne sert qu'au bouton.
+        let b = R::new(r.x, 28.0, r.w, 128.0);
+        p.card(b);
+        p.fill(R::new(b.x, b.y + 16.0, 2.0, b.h - 32.0), 1.0, ACCENT);
+        p.left("Bienvenue dans ScreenApp", &p.f.title, R::new(b.x + 22.0, b.y + 14.0, b.w - 44.0, 34.0), TEXT);
         p.left(
-            "Vérifie en 30 secondes où vont tes captures (onglet Capture) et ta touche (onglet Raccourcis). Tout s'enregistre tout seul.",
-            &p.f.body,
-            R::new(b.x + 24.0, b.y + 52.0, b.w - 48.0, 40.0),
-            rgb(0xD6D9F5),
-        );
-        p.button(R::new(b.x + 24.0, b.y + 92.0, 150.0, 30.0), "Régler la capture", None, true, Act::Nav(Page::Capture));
-        p.button(R::new(b.x + 184.0, b.y + 92.0, 110.0, 30.0), "C'est bon", None, false, Act::WelcomeDone);
-        y += 152.0;
-    } else {
-        page_header(p, r, "Accueil", "Capture, dessine, partage. Le plus léger possible.");
-        y = 116.0;
-    }
-
-    // Quatre actions.
-    let gap = 14.0;
-    let cw = (r.w - gap) / 2.0;
-    let ch = 92.0;
-    let gif_label = if crate::recorder::is_running() { "Arrêter le GIF" } else { "Enregistrer un GIF" };
-    for (i, (ic, title, key, act)) in [
-        (IC_CROP, "Capturer une zone", config::hotkey_text(c.hk_region), Act::CaptureRegion),
-        (IC_FULL, "Écran entier", config::hotkey_text(c.hk_full), Act::CaptureFull),
-        (IC_GIF, gif_label, config::hotkey_text(c.hk_gif), Act::CaptureGif),
-        (IC_WINDOW, "Fenêtre active", config::hotkey_text(c.hk_window), Act::Nav(Page::Keys)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let cr = R::new(r.x + (i % 2) as f32 * (cw + gap), y + (i / 2) as f32 * (ch + gap), cw, ch);
-        let hov = p.hit(cr, act);
-        p.fill(cr, 16.0, if hov { CARD_HOVER } else { CARD });
-        if hov {
-            if let Some(br) = p.gradient(cr, ACCENT_A, ACCENT_C) {
-                let rr = D2D1_ROUNDED_RECT { rect: cr.inset(0.75, 0.75).d2d(), radiusX: 16.0, radiusY: 16.0 };
-                p.rt.DrawRoundedRectangle(&rr, &br, 1.5, None);
-            }
-        } else {
-            p.stroke(cr, 16.0, STROKE, 1.0);
-        }
-        let ib = R::new(cr.x + 18.0, cr.y + (ch - 44.0) / 2.0, 44.0, 44.0);
-        p.fill_grad(ib, 12.0, ACCENT_A, ACCENT_B);
-        p.center(ic, &p.f.icon_big, ib.inset(0.0, -2.0), TEXT);
-        p.left(title, &p.f.h2, R::new(cr.x + 78.0, cr.y + 24.0, cw - 96.0, 22.0), TEXT);
-        let sub = if i == 3 { format!("{key} · depuis n'importe quelle app") } else { key };
-        p.left(&sub, &p.f.small, R::new(cr.x + 78.0, cr.y + 48.0, cw - 96.0, 18.0), MUTED);
-    }
-    y += 2.0 * ch + gap + 18.0;
-
-    // Destination.
-    let dr = R::new(r.x, y, r.w, 76.0);
-    p.card(dr);
-    let ib = R::new(dr.x + 18.0, dr.y + 18.0, 40.0, 40.0);
-    p.fill(ib, 10.0, rgb(0x232838));
-    p.center(if c.save { IC_FOLDER } else { IC_PASTE }, &p.f.icon, ib, ACCENT_C);
-    if c.save {
-        p.left("Dossier des captures", &p.f.body_bold, R::new(dr.x + 72.0, dr.y + 16.0, dr.w - 220.0, 20.0), TEXT);
-        p.left(&c.folder, &p.f.small, R::new(dr.x + 72.0, dr.y + 38.0, dr.w - 220.0, 20.0), MUTED);
-        p.button(R::new(dr.x + dr.w - 128.0, dr.y + 22.0, 110.0, 32.0), "Ouvrir", Some(IC_FOLDER), false, Act::OpenFolder);
-    } else {
-        p.left("Presse-papiers uniquement", &p.f.body_bold, R::new(dr.x + 72.0, dr.y + 16.0, dr.w - 220.0, 20.0), TEXT);
-        p.left("Aucun fichier n'est créé : colle ta capture avec Ctrl+V.", &p.f.small, R::new(dr.x + 72.0, dr.y + 38.0, dr.w - 220.0, 20.0), MUTED);
-        p.button(R::new(dr.x + dr.w - 128.0, dr.y + 22.0, 110.0, 32.0), "Modifier", None, false, Act::Nav(Page::Capture));
-    }
-    y += 76.0 + 16.0;
-
-    if y + 40.0 < WIN_H {
-        p.left(
-            "Astuce : Maj en relâchant pour dessiner, C pendant la sélection copie la couleur du pixel.",
-            &p.f.small,
-            R::new(r.x, y, r.w, 36.0),
+            "Vérifie où vont tes captures et quelle touche les déclenche. Tout s'enregistre au fur et à mesure.",
+            &p.f.body_wrap,
+            R::new(b.x + 22.0, b.y + 50.0, b.w - 44.0, 40.0),
             MUTED,
         );
+        p.button(R::new(b.x + 22.0, b.y + 86.0, 160.0, 30.0), "Régler la capture", None, true, Act::Nav(Page::Capture));
+        p.button(R::new(b.x + 192.0, b.y + 86.0, 110.0, 30.0), "C'est bon", None, false, Act::WelcomeDone);
+        y = b.y + b.h + 22.0;
+    } else {
+        page_header(p, r, "Accueil", "Une touche, une zone, c'est copié.");
+        y = 108.0;
+    }
+
+    // Quatre actions, en liste : icône, nom, description, touche.
+    p.section("Capturer", R::new(r.x, y, r.w, 16.0));
+    y += 22.0;
+    let rh = 56.0;
+    let gif_running = crate::recorder::is_running();
+    let rows = [
+        (IC_CROP, "Une zone", "Copiée dès que tu relâches la souris", config::hotkey_text(c.hk_region), Act::CaptureRegion),
+        (IC_FULL, "L'écran entier", "Tous les moniteurs d'un coup", config::hotkey_text(c.hk_full), Act::CaptureFull),
+        (
+            IC_GIF,
+            if gif_running { "Arrêter le GIF" } else { "Un GIF animé" },
+            if gif_running { "Enregistrement en cours" } else { "Choisis la zone, rappuie pour arrêter" },
+            config::hotkey_text(c.hk_gif),
+            Act::CaptureGif,
+        ),
+        (IC_WINDOW, "La fenêtre active", "Celle au premier plan, sans son ombre", config::hotkey_text(c.hk_window), Act::Nav(Page::Keys)),
+    ];
+    let list = R::new(r.x, y, r.w, rows.len() as f32 * rh);
+    p.card(list);
+    for (i, (ic, title, desc, key, act)) in rows.into_iter().enumerate() {
+        let row = R::new(list.x, y, list.w, rh);
+        let hov = p.hit(row, act);
+        if hov {
+            let rr = if i == 0 { row.inset(1.0, 1.0) } else { R::new(row.x + 1.0, row.y, row.w - 2.0, row.h - 1.0) };
+            p.fill(rr, R_CARD - 1.0, CARD_HOVER);
+        }
+        p.center(ic, &p.f.icon_big, R::new(row.x + 16.0, row.y, 28.0, rh), if hov { ACCENT } else { MUTED });
+        p.left(title, &p.f.body_bold, R::new(row.x + 58.0, row.y + 9.0, row.w - 300.0, 20.0), TEXT);
+        p.left(desc, &p.f.small, R::new(row.x + 58.0, row.y + 29.0, row.w - 300.0, 18.0), MUTED);
+        p.keycaps(R::new(row.x + row.w - 236.0, row.y, 220.0, rh), &key);
+        if i < 3 {
+            p.separator(row.x + 16.0, y + rh, row.w - 32.0);
+        }
+        y += rh;
+    }
+    y += 22.0;
+
+    // Destination.
+    p.section("Destination", R::new(r.x, y, r.w, 16.0));
+    y += 22.0;
+    let dr = R::new(r.x, y, r.w, 60.0);
+    p.card(dr);
+    p.center(if c.save { IC_FOLDER } else { IC_PASTE }, &p.f.icon_big, R::new(dr.x + 16.0, dr.y, 28.0, dr.h), MUTED);
+    if c.save {
+        p.left("Presse-papiers et dossier", &p.f.body_bold, R::new(dr.x + 58.0, dr.y + 10.0, dr.w - 200.0, 20.0), TEXT);
+        p.left(&c.folder, &p.f.small, R::new(dr.x + 58.0, dr.y + 30.0, dr.w - 200.0, 18.0), MUTED);
+        p.button(R::new(dr.x + dr.w - 124.0, dr.y + 14.0, 108.0, 32.0), "Ouvrir", Some(IC_FOLDER), false, Act::OpenFolder);
+    } else {
+        p.left("Presse-papiers uniquement", &p.f.body_bold, R::new(dr.x + 58.0, dr.y + 10.0, dr.w - 200.0, 20.0), TEXT);
+        p.left("Aucun fichier créé, colle avec Ctrl+V", &p.f.small, R::new(dr.x + 58.0, dr.y + 30.0, dr.w - 200.0, 18.0), MUTED);
+        p.button(R::new(dr.x + dr.w - 124.0, dr.y + 14.0, 108.0, 32.0), "Modifier", None, false, Act::Nav(Page::Capture));
+    }
+    y += 60.0 + 16.0;
+
+    if y + 20.0 < WIN_H {
+        p.left("Maj en relâchant : dessiner avant de copier.   C pendant la sélection : copier la couleur.", &p.f.small, R::new(r.x, y, r.w, 20.0), SUBTLE);
     }
 }
 
 unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
     page_header(p, r, "Capture", "Où vont tes captures, dans quel format, et comment.");
     // Carte « destination ».
-    let card = R::new(r.x, 112.0, r.w, 3.0 * 60.0 + 8.0);
+    let card = R::new(r.x, 108.0, r.w, 3.0 * 60.0 + 8.0);
     p.card(card);
     let row_h = 60.0;
     let mut y = card.y + 4.0;
@@ -732,7 +797,7 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
 
     let r1 = row(y);
     p.left("Enregistrer les captures sur ce PC", &p.f.body_bold, R::new(r1.x, r1.y + 8.0, r1.w - 80.0, 20.0), TEXT);
-    p.left("Désactivé : presse-papiers seulement (Ctrl+V), aucun fichier créé.", &p.f.small, R::new(r1.x, r1.y + 28.0, r1.w - 80.0, 20.0), MUTED);
+    p.left("Désactivé : presse-papiers seulement, aucun fichier créé.", &p.f.small, R::new(r1.x, r1.y + 28.0, r1.w - 80.0, 20.0), MUTED);
     p.toggle(R::new(r1.x + r1.w - 60.0, r1.y, 60.0, row_h), c.save, Act::ToggleSave);
     p.separator(r1.x, y + row_h, r1.w);
     y += row_h;
@@ -749,11 +814,12 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
     let r3 = row(y);
     p.left("Format de l'image", &p.f.body_bold, R::new(r3.x, r3.y + 8.0, 200.0, 20.0), TEXT);
     let desc = match c.format {
-        Format::Png => "PNG : qualité parfaite, idéal pour du texte et des interfaces.",
-        Format::Jpg => "JPG : fichiers bien plus légers, idéal pour photos et jeux.",
-        Format::Bmp => "BMP : sans compression, fichiers très lourds.",
+        Format::Png => "Net, idéal pour texte et interfaces.",
+        Format::Jpg => "Léger, pour photos et jeux.",
+        Format::Bmp => "Sans compression, très lourd.",
     };
-    p.left(desc, &p.f.small, R::new(r3.x, r3.y + 28.0, r3.w - 330.0, 30.0), MUTED);
+    let ctl_w = 3.0 * 54.0 + if c.format == Format::Jpg { 3.0 * 44.0 + 14.0 } else { 0.0 };
+    p.left(desc, &p.f.small, R::new(r3.x, r3.y + 28.0, r3.w - ctl_w - 24.0, 20.0), MUTED);
     // Contrôle segmenté.
     let seg_w = 54.0;
     let mut sx = r3.x + r3.w - 3.0 * seg_w;
@@ -762,16 +828,17 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
         sx -= 3.0 * qual_w + 14.0;
     }
     let seg = R::new(sx - 4.0, r3.y + 12.0, 3.0 * seg_w + 8.0, 36.0);
-    p.fill(seg, 10.0, rgb(0x11131A));
+    p.fill(seg, R_CTRL + 2.0, FIELD);
+    p.stroke(seg, R_CTRL + 2.0, STROKE, 1.0);
     for (i, (f, label)) in [(Format::Png, "PNG"), (Format::Jpg, "JPG"), (Format::Bmp, "BMP")].into_iter().enumerate() {
         let b = R::new(sx + i as f32 * seg_w, r3.y + 16.0, seg_w, 28.0);
         let hov = p.hit(b, Act::SetFormat(i as u8));
         if c.format == f {
-            p.fill_grad(b, 7.0, ACCENT_A, ACCENT_B);
+            p.fill(b, R_CTRL, ACCENT);
         } else if hov {
-            p.fill(b, 7.0, rgb(0x262A38));
+            p.fill(b, R_CTRL, CARD_HOVER);
         }
-        p.center(label, &p.f.body_bold, b, if c.format == f { TEXT } else { rgb(0xB4B9C9) });
+        p.center(label, &p.f.body_bold, b, if c.format == f { ON_ACCENT } else { MUTED });
     }
     if c.format == Format::Jpg {
         let qx = r3.x + r3.w - 3.0 * qual_w;
@@ -779,11 +846,9 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
             let b = R::new(qx + i as f32 * qual_w, r3.y + 16.0, qual_w - 4.0, 28.0);
             let hov = p.hit(b, Act::SetQuality(q));
             let sel = c.jpeg_quality == q;
-            p.fill(b, 7.0, if sel { rgb(0x2B2550) } else if hov { rgb(0x262A38) } else { rgb(0x1C1F2A) });
-            if sel {
-                p.stroke(b, 7.0, ACCENT_A, 1.5);
-            }
-            p.center(&format!("{q}%"), &p.f.small, b, if sel { TEXT } else { MUTED });
+            p.fill(b, R_CTRL, if sel { ACCENT_SOFT } else if hov { CARD_HOVER } else { FIELD });
+            p.stroke(b, R_CTRL, if sel { ACCENT } else { STROKE }, 1.0);
+            p.center(&format!("{q} %"), &p.f.small, b, if sel { ACCENT } else { MUTED });
         }
     }
 
@@ -803,8 +868,8 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
     for (i, (title, desc, on, a)) in tiles.into_iter().enumerate() {
         let t = R::new(r.x + (i % 2) as f32 * (tw + gap), ty + (i / 2) as f32 * (th + gap), tw, th);
         let hov = p.hovering(t, a);
-        p.fill(t, 14.0, if hov { CARD_HOVER } else { CARD });
-        p.stroke(t, 14.0, STROKE, 1.0);
+        p.fill(t, R_CARD, if hov { CARD_HOVER } else { CARD });
+        p.stroke(t, R_CARD, STROKE, 1.0);
         p.left(title, &p.f.body_bold, R::new(t.x + 16.0, t.y + 12.0, t.w - 84.0, 20.0), TEXT);
         p.left(desc, &p.f.small, R::new(t.x + 16.0, t.y + 32.0, t.w - 84.0, 20.0), MUTED);
         p.toggle(R::new(t.x + t.w - 76.0, t.y, 60.0, th), on, a);
@@ -816,7 +881,7 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
 unsafe fn draw_keys(p: &mut Painter, r: R, c: &config::Config, recording: Option<u8>) {
     page_header(p, r, "Raccourcis", "Clique sur une touche puis appuie sur la combinaison de ton choix.");
     let rh = 60.0;
-    let card = R::new(r.x, 108.0, r.w, 5.0 * rh + 8.0);
+    let card = R::new(r.x, 104.0, r.w, 5.0 * rh + 12.0);
     p.card(card);
     let mut y = card.y + 4.0;
     for (i, title, desc, hk) in [
@@ -829,20 +894,29 @@ unsafe fn draw_keys(p: &mut Painter, r: R, c: &config::Config, recording: Option
         p.left(title, &p.f.body_bold, R::new(row.x, row.y + 8.0, row.w - 210.0, 20.0), TEXT);
         p.left(desc, &p.f.small, R::new(row.x, row.y + 28.0, row.w - 210.0, 20.0), MUTED);
         let rec = recording == Some(i);
-        let label = if rec { "Appuie sur une touche…".to_string() } else { config::hotkey_text(hk) };
-        p.chip(R::new(row.x + row.w - 190.0, row.y + 12.0, 190.0, 36.0), &label, rec, Act::Record(i));
+        let slot = R::new(row.x + row.w - 190.0, row.y + 12.0, 190.0, 36.0);
+        if rec {
+            p.chip(slot, "Appuie sur une touche…", true, Act::Record(i));
+        } else {
+            let hov = p.hit(slot, Act::Record(i));
+            if hov {
+                p.fill(slot, R_CTRL, CARD_HOVER);
+                p.stroke(slot, R_CTRL, OFF, 1.0);
+            }
+            p.keycaps(slot.inset(8.0, 0.0), &config::hotkey_text(hk));
+        }
         p.separator(row.x, y + rh, row.w);
         y += rh;
     }
-    let row = R::new(card.x + 20.0, y - 4.0, card.w - 40.0, rh + 4.0);
-    p.row_text(row, "Remplacer l'Outil Capture de Windows", "Windows 11 ouvre son propre outil avec Impr. écran : activé, la touche revient à ScreenApp.");
+    let row = R::new(card.x + 20.0, y, card.w - 40.0, rh + 4.0);
+    p.row_text(row, "Remplacer l'Outil Capture de Windows", "Impr. écran ouvre l'outil de Windows 11 par défaut. Activé, la touche revient à ScreenApp.");
     p.toggle(R::new(row.x + row.w - 60.0, row.y, 60.0, row.h), !crate::autostart::snipping_on_printscreen(), Act::ToggleSnip);
 
     let by = card.y + card.h + 14.0;
     p.button(R::new(r.x, by, 180.0, 34.0), "Rétablir par défaut", None, false, Act::ResetKeys);
     p.left(
-        "Les touches sont interceptées avant les jeux, même en plein écran. Échap annule l'enregistrement.",
-        &p.f.small,
+        "Touches interceptées avant les jeux, même en plein écran. Échap annule.",
+        &p.f.small_wrap,
         R::new(r.x + 196.0, by, r.w - 196.0, 34.0),
         MUTED,
     );
@@ -871,11 +945,10 @@ unsafe fn draw_upload(
     for (i, ic, title, desc, dest) in rows {
         let row = R::new(card.x + 18.0, y, card.w - 36.0, row_h);
         let ib = R::new(row.x, row.y + 12.0, 38.0, 38.0);
-        p.fill(ib, 10.0, rgb(0x232838));
-        p.center(ic, &p.f.icon, ib, ACCENT_C);
+        p.center(ic, &p.f.icon_big, ib, MUTED);
         p.left(title, &p.f.body_bold, R::new(row.x + 52.0, row.y + 10.0, 200.0, 20.0), TEXT);
         let (status, col) = match &tests[i as usize] {
-            Some((t, ok)) => (t.clone(), if *ok { GOOD } else { rgb(0xF87171) }),
+            Some((t, ok)) => (t.clone(), if *ok { GOOD } else { DANGER }),
             None => (desc.to_string(), MUTED),
         };
         p.left(&status, &p.f.small, R::new(row.x + 52.0, row.y + 32.0, row.w - 52.0 - 290.0, 20.0), col);
@@ -892,8 +965,8 @@ unsafe fn draw_upload(
     let mut y = card.y + card.h + 14.0;
     let t = R::new(r.x, y, r.w, 56.0);
     let hov = p.hovering(t, Act::ToggleAutoUpload);
-    p.fill(t, 14.0, if hov { CARD_HOVER } else { CARD });
-    p.stroke(t, 14.0, STROKE, 1.0);
+    p.fill(t, R_CARD, if hov { CARD_HOVER } else { CARD });
+    p.stroke(t, R_CARD, STROKE, 1.0);
     p.left("Envoyer chaque capture automatiquement", &p.f.body_bold, R::new(t.x + 18.0, t.y + 8.0, t.w - 100.0, 20.0), TEXT);
     p.left("La capture part vers la destination « Images » et le lien remplace l'image dans le presse-papiers.", &p.f.small, R::new(t.x + 18.0, t.y + 28.0, t.w - 100.0, 20.0), MUTED);
     p.toggle(R::new(t.x + t.w - 76.0, t.y, 60.0, t.h), c.auto_upload, Act::ToggleAutoUpload);
@@ -904,8 +977,8 @@ unsafe fn draw_upload(
     if [&c.image_dest, &c.file_dest, &c.text_dest].iter().any(|d| **d == Dest::Imgur) {
         p.left("Client ID Imgur", &p.f.body_bold, R::new(r.x, y, 130.0, 34.0), TEXT);
         let field = R::new(r.x + 130.0, y, r.w - 130.0 - 160.0, 34.0);
-        p.fill(field, 8.0, rgb(0x181B25));
-        p.stroke(field, 8.0, STROKE, 1.0);
+        p.fill(field, R_CTRL, FIELD);
+        p.stroke(field, R_CTRL, STROKE, 1.0);
         edit = Some(field.inset(12.0, 8.0));
         p.button(R::new(r.x + r.w - 150.0, y, 150.0, 34.0), "Créer un Client ID", Some(IC_LINK), false, Act::ImgurHelp);
         y += 46.0;
@@ -918,7 +991,7 @@ unsafe fn draw_upload(
     if customs.is_empty() {
         p.left(
             "Ton hébergeur propose un fichier .sxcu (souvent « config ShareX ») ? Glisse-le dans cette fenêtre ou importe-le : il sera prêt à l'emploi.",
-            &p.f.small,
+            &p.f.small_wrap,
             R::new(r.x, y, r.w, 36.0),
             MUTED,
         );
@@ -940,15 +1013,15 @@ unsafe fn draw_upload(
                 break;
             }
             let chip = R::new(x, y, wdt, 32.0);
-            p.fill(chip, 8.0, rgb(0x1C1F2A));
-            p.stroke(chip, 8.0, STROKE, 1.0);
+            p.fill(chip, R_CTRL, FIELD);
+            p.stroke(chip, R_CTRL, STROKE, 1.0);
             p.left(&label, &p.f.small, R::new(chip.x + 12.0, chip.y, chip.w - 40.0, chip.h), TEXT);
             let xr = R::new(chip.x + chip.w - 30.0, chip.y + 4.0, 24.0, 24.0);
             let hov = p.hit(xr, Act::RemoveCustom(i));
             if hov {
-                p.fill(xr, 6.0, rgb(0x3A2030));
+                p.fill(xr, 4.0, CARD_HOVER);
             }
-            p.center("✕", &p.f.small, xr, if hov { rgb(0xF87171) } else { MUTED });
+            p.center("✕", &p.f.small, xr, if hov { DANGER } else { MUTED });
             x += wdt + 8.0;
         }
     }
@@ -973,12 +1046,12 @@ unsafe fn draw_history(p: &mut Painter, r: R, items: &[crate::history::Entry]) {
             break;
         }
         let row = R::new(r.x, y, r.w, rh - 6.0);
-        p.fill(row, 12.0, CARD);
-        p.stroke(row, 12.0, STROKE, 1.0);
+        p.fill(row, R_CARD, CARD);
+        p.stroke(row, R_CARD, STROKE, 1.0);
         // Badge du type.
         let badge = R::new(row.x + 12.0, row.y + 12.0, 70.0, 24.0);
-        p.fill(badge, 7.0, if e.kind == "GIF" { rgb(0x3A2350) } else { rgb(0x232838) });
-        p.center(&e.kind, &p.f.small, badge, if e.kind == "GIF" { rgb(0xD8B4FE) } else { ACCENT_C });
+        p.stroke(badge, 4.0, if e.kind == "GIF" { ACCENT } else { OFF }, 1.0);
+        p.center(&e.kind, &p.f.label, badge, if e.kind == "GIF" { ACCENT } else { MUTED });
         let name = if !e.path.is_empty() {
             std::path::Path::new(&e.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| e.path.clone())
         } else if !e.link.is_empty() {
@@ -1009,9 +1082,9 @@ unsafe fn draw_history(p: &mut Painter, r: R, items: &[crate::history::Entry]) {
 
 unsafe fn draw_about(p: &mut Painter, r: R) {
     page_header(p, r, "À propos", "Un outil de capture qui ne se fait pas remarquer.");
-    let card = R::new(r.x, 112.0, r.w, 170.0);
+    let card = R::new(r.x, 108.0, r.w, 170.0);
     p.card(card);
-    p.logo(R::new(card.x + 24.0, card.y + 24.0, 72.0, 72.0));
+    p.logo(R::new(card.x + 24.0, card.y + 24.0, 64.0, 64.0));
     p.left("ScreenApp", &p.f.title, R::new(card.x + 116.0, card.y + 24.0, 300.0, 36.0), TEXT);
     p.left(concat!("Version ", env!("CARGO_PKG_VERSION")), &p.f.body, R::new(card.x + 116.0, card.y + 60.0, 300.0, 20.0), MUTED);
     let mem = crate::memory_mb();
@@ -1025,8 +1098,7 @@ unsafe fn draw_about(p: &mut Painter, r: R) {
     let uc = R::new(r.x, card.y + card.h + 16.0, r.w, 76.0);
     p.card(uc);
     let ib = R::new(uc.x + 18.0, uc.y + 18.0, 40.0, 40.0);
-    p.fill(ib, 10.0, rgb(0x232838));
-    p.center(IC_UPLOAD, &p.f.icon, ib, ACCENT_C);
+    p.center(IC_UPLOAD, &p.f.icon_big, ib, MUTED);
     use crate::update::Status;
     let (title, desc, button): (String, String, Option<(&str, Act, bool)>) = match crate::update_status() {
         Status::Idle => ("Mises à jour".into(), "ScreenApp vérifie à chaque démarrage.".into(), Some(("Vérifier", Act::CheckUpdate, false))),
@@ -1539,7 +1611,7 @@ pub fn shots(main: HWND, dir: &std::path::Path) {
             let bmp = CreateCompatibleBitmap(screen, cw, ch);
             let old = SelectObject(mem, bmp);
             BitBlt(mem, 0, 0, cw, ch, screen, pt.x, pt.y, SRCCOPY | CAPTUREBLT);
-            let mut bi = crate::capture::bitmap_info(cw, ch);
+            let mut bi = crate::capture::bitmap_info(cw, -ch);
             let mut px = vec![0u8; (cw * ch * 4) as usize];
             GetDIBits(mem, bmp, 0, ch as u32, px.as_mut_ptr() as _, &mut bi, DIB_RGB_COLORS);
             SelectObject(mem, old);
