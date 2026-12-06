@@ -70,6 +70,7 @@ struct Edit {
     shapes: Vec<Shape>,
     drawing: Option<Shape>,
     text: Option<TextEdit>,
+    dim: Option<Surface>, // version assombrie de comp (mode barre dès l'appui)
 }
 
 enum Mode {
@@ -97,6 +98,10 @@ struct State {
     rect_only: bool,
     out_rect: Option<RECT>,
     picked: Option<u32>,
+    studio: bool,               // barre d'outils dès l'appui, dessin sur tout l'écran
+    picking: bool,              // outil « Sélection » actif
+    anchor: Option<(i32, i32)>, // début de la zone en mode studio
+    bar_at: (i32, i32, i32),    // origine x, y et largeur du moniteur de la barre
 }
 
 thread_local! {
@@ -176,6 +181,10 @@ fn select(img: &Image, annotate: bool, rect_only: bool) -> (Option<Image>, Optio
             rect_only,
             out_rect: None,
             picked: None,
+            studio: !rect_only && crate::config::get().capture_toolbar,
+            picking: true,
+            anchor: None,
+            bar_at: monitor_at(pt, img),
         };
         drop(dim);
         STATE.with(|s| *s.borrow_mut() = Some(state));
@@ -191,6 +200,14 @@ fn select(img: &Image, annotate: bool, rect_only: bool) -> (Option<Image>, Optio
         if !hwnd.is_null() {
             let dpi = GetDpiForWindow(hwnd);
             with(|st| st.scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 });
+            if with(|st| st.studio).unwrap_or(false) {
+                begin_edit(RECT { left: 0, top: 0, right: img.w, bottom: img.h });
+                with(|st| {
+                    if let Mode::Edit(e) = &mut st.mode {
+                        e.dim = Some(dim_of(e));
+                    }
+                });
+            }
             ShowWindow(hwnd, SW_SHOW);
             force_foreground(hwnd);
             let mut msg: MSG = std::mem::zeroed();
@@ -229,6 +246,34 @@ fn select(img: &Image, annotate: bool, rect_only: bool) -> (Option<Image>, Optio
     }
 }
 
+/// Moniteur sous le curseur, en coordonnées de l'overlay : (x, y, largeur).
+unsafe fn monitor_at(pt: POINT, img: &Image) -> (i32, i32, i32) {
+    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(mon, &mut mi) != 0 {
+        let r = mi.rcMonitor;
+        (r.left - img.x, r.top - img.y, r.right - r.left)
+    } else {
+        (0, 0, img.w)
+    }
+}
+
+/// Image assombrie (fond hors sélection) à partir des pixels composés.
+unsafe fn dim_of(e: &Edit) -> Surface {
+    let len = (e.base.w * e.base.h * 4) as usize;
+    let src = std::slice::from_raw_parts(e.comp.bits, len);
+    let dim: Vec<u8> = src.chunks_exact(4).flat_map(|p| [p[0] / 5 * 2, p[1] / 5 * 2, p[2] / 5 * 2, 255]).collect();
+    Surface::new(e.base.w, e.base.h, Some(&dim))
+}
+
+/// Découpe la zone `r` dans l'image composée (annotations comprises).
+unsafe fn crop_comp(e: &Edit, r: RECT) -> Image {
+    let len = (e.base.w * e.base.h * 4) as usize;
+    let all = Image { x: e.base.x, y: e.base.y, w: e.base.w, h: e.base.h, px: std::slice::from_raw_parts(e.comp.bits, len).to_vec() };
+    all.crop(r.left - e.sel.left, r.top - e.sel.top, r.right - r.left, r.bottom - r.top)
+}
+
 /// Passe au premier plan même si un jeu plein écran a le focus
 /// (Windows bloque normalement SetForegroundWindow dans ce cas).
 unsafe fn force_foreground(hwnd: HWND) {
@@ -262,12 +307,15 @@ unsafe fn begin_edit(sel: RECT) {
         let full = &*st.full;
         let base = full.crop(sel.left, sel.top, sel.right - sel.left, sel.bottom - sel.top);
         let comp = Surface::new(base.w, base.h, Some(&base.px));
-        st.mode = Mode::Edit(Box::new(Edit { sel, base, comp, shapes: Vec::new(), drawing: None, text: None }));
+        st.mode = Mode::Edit(Box::new(Edit { sel, base, comp, shapes: Vec::new(), drawing: None, text: None, dim: None }));
     });
 }
 
 unsafe fn rerender(e: &mut Edit) {
     annotate::render(e.comp.dc, e.comp.bits, &e.base.px, e.base.w, e.base.h, (e.sel.left, e.sel.top), &e.shapes);
+    if e.dim.is_some() {
+        e.dim = Some(dim_of(e));
+    }
 }
 
 unsafe fn validate(hwnd: HWND) {
@@ -373,8 +421,15 @@ unsafe fn end_text(hwnd: HWND, keep: bool) {
 
 unsafe fn press(hwnd: HWND, b: Btn) {
     match b {
+        Btn::Select => {
+            with(|st| st.picking = true);
+        }
         Btn::Tool(t) => {
-            with(|st| st.tool = t);
+            with(|st| {
+                st.tool = t;
+                st.picking = false;
+                st.anchor = None;
+            });
         }
         Btn::Color => {
             with(|st| st.color = (st.color + 1) % PALETTE.len());
@@ -388,6 +443,7 @@ unsafe fn press(hwnd: HWND, b: Btn) {
 
 fn toolbar_layout(st: &State) -> Option<toolbar::Layout> {
     match &st.mode {
+        Mode::Edit(_) if st.studio => Some(toolbar::layout_top((st.bar_at.0, st.bar_at.1), st.bar_at.2, st.scale)),
         Mode::Edit(e) => Some(toolbar::layout(e.sel, st.w, st.h, st.scale)),
         _ => None,
     }
@@ -408,30 +464,37 @@ unsafe fn paint(hwnd: HWND) {
                 Some(r)
             }
             Mode::Select { anchor: None } => {
-                // Avant le clic : réticule + rappel des touches à côté du curseur.
-                let (x, y) = st.cur;
-                FillRect(b, &RECT { left: 0, top: y, right: st.w, bottom: y + 1 }, accent);
-                FillRect(b, &RECT { left: x, top: 0, right: x + 1, bottom: st.h }, accent);
-                let hint: Vec<u16> = if st.annotate {
-                    " Glisse pour capturer · Échap : annuler ".encode_utf16().collect()
+                // Avant le clic : rappel des touches près du curseur (la loupe montre la position).
+                let hint = if st.annotate {
+                    "Glisse pour capturer · Échap : annuler"
                 } else {
-                    " Glisse pour capturer · Maj en relâchant : dessiner · Échap : annuler ".encode_utf16().collect()
+                    "Glisse pour capturer · Maj en relâchant : dessiner · Échap : annuler"
                 };
-                let font = make_font((12.0 * st.scale) as i32 + 2, FW_NORMAL as i32, "Segoe UI");
-                let of = SelectObject(b, font);
-                let mut sz = SIZE { cx: 0, cy: 0 };
-                GetTextExtentPoint32W(b, hint.as_ptr(), hint.len() as i32, &mut sz);
-                let off = (16.0 * st.scale) as i32;
-                let hx = if x + off + sz.cx < st.w { x + off } else { x - off - sz.cx };
-                let hy = if y + off + sz.cy < st.h { y + off } else { y - off - sz.cy };
-                let bg = CreateSolidBrush(0x00141719);
-                FillRect(b, &RECT { left: hx, top: hy, right: hx + sz.cx, bottom: hy + sz.cy + 4 }, bg);
-                DeleteObject(bg);
-                SetBkMode(b, TRANSPARENT as _);
-                SetTextColor(b, 0x00EAEEF1);
-                TextOutW(b, hx, hy + 2, hint.as_ptr(), hint.len() as i32);
-                SelectObject(b, of);
-                DeleteObject(font);
+                draw_hint(st, b, hint);
+                None
+            }
+            Mode::Edit(e) if st.studio && st.picking => {
+                // Studio, outil Sélection : écran (dessins compris) assombri, zone en clair.
+                let src = e.dim.as_ref().map(|d| d.dc).unwrap_or(e.comp.dc);
+                BitBlt(b, 0, 0, st.w, st.h, src, 0, 0, SRCCOPY);
+                match st.anchor {
+                    Some(a) => {
+                        let r = norm(a, st.cur);
+                        BitBlt(b, r.left, r.top, r.right - r.left, r.bottom - r.top, e.comp.dc, r.left, r.top, SRCCOPY);
+                        Some(r)
+                    }
+                    None => {
+                        draw_hint(st, b, "Glisse pour capturer · 1 à 6 : dessiner · Entrée : tout l'écran · Échap : annuler");
+                        None
+                    }
+                }
+            }
+            Mode::Edit(e) if st.studio => {
+                // Studio, outil de dessin : l'écran en clair, on dessine dessus.
+                BitBlt(b, 0, 0, st.w, st.h, e.comp.dc, 0, 0, SRCCOPY);
+                if let Some(s) = &e.drawing {
+                    annotate::draw_gdi(b, s);
+                }
                 None
             }
             Mode::Edit(e) => {
@@ -448,7 +511,8 @@ unsafe fn paint(hwnd: HWND) {
         };
 
         // Loupe (pendant la sélection) : zoom ×8 autour du curseur + couleur du pixel.
-        if matches!(st.mode, Mode::Select { .. }) {
+        let loupe = matches!(st.mode, Mode::Select { .. }) || (st.studio && st.picking);
+        if loupe && !toolbar_layout(st).is_some_and(|l| toolbar::contains(&l, st.cur.0, st.cur.1)) {
             draw_loupe(st, b);
         }
 
@@ -477,7 +541,7 @@ unsafe fn paint(hwnd: HWND) {
 
         if let Some(l) = toolbar_layout(st) {
             let can_undo = matches!(&st.mode, Mode::Edit(e) if !e.shapes.is_empty());
-            let look = toolbar::Look { tool: st.tool, color: current_color(st), hover: st.hover, can_undo };
+            let look = toolbar::Look { tool: st.tool, color: current_color(st), hover: st.hover, can_undo, picking: st.studio && st.picking };
             toolbar::draw(b, &l, &look, st.scale);
         }
 
@@ -485,6 +549,28 @@ unsafe fn paint(hwnd: HWND) {
         BitBlt(hdc, p.left, p.top, p.right - p.left, p.bottom - p.top, b, p.left, p.top, SRCCOPY);
     });
     EndPaint(hwnd, &ps);
+}
+
+/// Petit rappel des touches à côté du curseur.
+unsafe fn draw_hint(st: &State, b: HDC, text: &str) {
+    let (x, y) = st.cur;
+    let hint: Vec<u16> = format!(" {text} ").encode_utf16().collect();
+    let font = make_font((12.0 * st.scale) as i32 + 2, FW_NORMAL as i32, "Segoe UI");
+    let of = SelectObject(b, font);
+    let mut sz = SIZE { cx: 0, cy: 0 };
+    GetTextExtentPoint32W(b, hint.as_ptr(), hint.len() as i32, &mut sz);
+    let off = (16.0 * st.scale) as i32;
+    // Sous le curseur à gauche, pour ne pas croiser la loupe (en bas à droite).
+    let hx = if x - off - sz.cx >= 0 { x - off - sz.cx } else { x + off };
+    let hy = if y + off + sz.cy < st.h { y + off } else { y - off - sz.cy };
+    let bg = CreateSolidBrush(0x00141719);
+    FillRect(b, &RECT { left: hx, top: hy, right: hx + sz.cx, bottom: hy + sz.cy + 4 }, bg);
+    DeleteObject(bg);
+    SetBkMode(b, TRANSPARENT as _);
+    SetTextColor(b, 0x00EAEEF1);
+    TextOutW(b, hx, hy + 2, hint.as_ptr(), hint.len() as i32);
+    SelectObject(b, of);
+    DeleteObject(font);
 }
 
 unsafe fn draw_loupe(st: &State, b: HDC) {
@@ -562,6 +648,11 @@ unsafe fn on_lbutton_down(hwnd: HWND, p: (i32, i32)) {
             st.cur = p;
             false
         }
+        Mode::Edit(_) if st.studio && st.picking => {
+            st.anchor = Some(p);
+            st.cur = p;
+            false
+        }
         Mode::Edit(e) => {
             if st.tool == Tool::Text {
                 inside(&e.sel, p)
@@ -583,6 +674,31 @@ unsafe fn on_lbutton_down(hwnd: HWND, p: (i32, i32)) {
 
 unsafe fn on_lbutton_up(hwnd: HWND) {
     ReleaseCapture();
+    // Studio : la zone tracée part tout de suite, dessins compris.
+    let studio_pick = with(|st| st.studio && st.picking && matches!(st.mode, Mode::Edit(_))).unwrap_or(false);
+    if studio_pick {
+        end_text(hwnd, true);
+        let img = with(|st| {
+            let a = st.anchor.take()?;
+            let r = norm(a, st.cur);
+            if r.right - r.left <= 3 || r.bottom - r.top <= 3 {
+                return None;
+            }
+            match &mut st.mode {
+                Mode::Edit(e) => {
+                    rerender(e);
+                    Some(crop_comp(e, r))
+                }
+                _ => None,
+            }
+        })
+        .flatten();
+        if img.is_some() {
+            finish(img);
+        }
+        redraw(hwnd);
+        return;
+    }
     let to_edit = with(|st| match &mut st.mode {
         Mode::Select { anchor } => {
             let r = anchor.map(|a| norm(a, st.cur));
@@ -625,7 +741,11 @@ unsafe fn on_lbutton_up(hwnd: HWND) {
 
 unsafe fn on_key(hwnd: HWND, key: u16) {
     let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
-    let selecting = with(|st| matches!(st.mode, Mode::Select { .. })).unwrap_or(false);
+    let selecting = with(|st| matches!(st.mode, Mode::Select { .. }) || (st.studio && st.picking)).unwrap_or(false);
+    if key == b'S' as u16 && !ctrl && with(|st| st.studio).unwrap_or(false) {
+        press(hwnd, Btn::Select);
+        return;
+    }
     if selecting && key == b'C' as u16 && !ctrl {
         // Pipette : couleur du pixel sous le curseur.
         with(|st| {
@@ -692,7 +812,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_LBUTTONDBLCLK => {
             let p = point_from_lparam(lp);
             let ok = with(|st| {
-                st.tool != Tool::Text && toolbar_layout(st).is_some_and(|l| !toolbar::contains(&l, p.0, p.1))
+                !(st.studio && st.picking) && st.tool != Tool::Text && toolbar_layout(st).is_some_and(|l| !toolbar::contains(&l, p.0, p.1))
             })
             .unwrap_or(false);
             if ok {
@@ -704,7 +824,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_RBUTTONUP => {
             // Clic droit : en édition on revient à la sélection, sinon on annule.
-            let back = with(|st| matches!(st.mode, Mode::Edit(_))).unwrap_or(false);
+            let back = with(|st| matches!(st.mode, Mode::Edit(_)) && !st.studio).unwrap_or(false);
             if back {
                 end_text(hwnd, false);
                 with(|st| st.mode = Mode::Select { anchor: None });

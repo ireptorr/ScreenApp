@@ -2,8 +2,8 @@
 1 ICON "screenapp.ico"
 1 24 "screenapp.manifest"
 1 VERSIONINFO
-FILEVERSION 0,5,1,0
-PRODUCTVERSION 0,5,1,0
+FILEVERSION 0,6,0,0
+PRODUCTVERSION 0,6,0,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -11,8 +11,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "ScreenApp - capture d'écran légère"
       VALUE "ProductName", "ScreenApp"
-      VALUE "FileVersion", "0.5.1"
-      VALUE "ProductVersion", "0.5.1"
+      VALUE "FileVersion", "0.6.0"
+      VALUE "ProductVersion", "0.6.0"
     END
   END
   BLOCK "VarFileInfo"

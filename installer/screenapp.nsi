@@ -5,7 +5,7 @@ RequestExecutionLevel user
 
 !define APP "ScreenApp"
 !ifndef VERSION
-  !define VERSION "0.5.1"
+  !define VERSION "0.6.0"
 !endif
 !define EXE "ScreenApp.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ScreenApp"
@@ -114,6 +114,7 @@ Section "Uninstall"
   Delete "$DESKTOP\${APP}.lnk"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP}"
   DeleteRegKey HKCU "${UNINST_KEY}"
+  DeleteRegKey HKCU "Software\Classes\*\shell\${APP}"
   DeleteRegKey HKCU "Software\${APP}"
   ; Les réglages (%APPDATA%\ScreenApp) et les captures sont conservés.
 SectionEnd

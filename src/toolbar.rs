@@ -8,6 +8,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Btn {
+    Select,
     Tool(Tool),
     Color,
     Undo,
@@ -18,11 +19,12 @@ pub enum Btn {
 impl Btn {
     pub fn label(self) -> &'static str {
         match self {
+            Btn::Select => "Sélectionner la zone à capturer (S)",
             Btn::Tool(t) => t.label(),
             Btn::Color => "Couleur (C, molette = épaisseur)",
             Btn::Undo => "Annuler le dernier trait (Ctrl+Z)",
             Btn::Cancel => "Abandonner (Échap)",
-            Btn::Ok => "Valider la capture (Entrée, double-clic)",
+            Btn::Ok => "Capturer (Entrée)",
         }
     }
 }
@@ -32,18 +34,21 @@ pub struct Layout {
     pub buttons: Vec<(Btn, RECT)>,
 }
 
+/// Barre fixe en haut, centrée sur le moniteur principal (mode « barre dès l'appui »).
+pub fn layout_top(origin: (i32, i32), mon_w: i32, scale: f32) -> Layout {
+    let mut l = layout_inner(true, scale);
+    let w = l.bar.right - l.bar.left;
+    let x = origin.0 + (mon_w - w) / 2;
+    let y = origin.1 + (16.0 * scale) as i32;
+    l.shift(x, y);
+    l
+}
+
 /// Place la barre sous la sélection, sinon au-dessus, sinon à l'intérieur.
 pub fn layout(sel: RECT, screen_w: i32, screen_h: i32, scale: f32) -> Layout {
+    let mut l = layout_inner(false, scale);
+    let (width, height) = (l.bar.right, l.bar.bottom);
     let s = |v: f32| (v * scale).round() as i32;
-    let btn = s(34.0);
-    let pad = s(4.0);
-    let gap = s(10.0);
-    let mut order: Vec<Option<Btn>> = Tool::ALL.iter().map(|t| Some(Btn::Tool(*t))).collect();
-    order.extend([None, Some(Btn::Color), Some(Btn::Undo), None, Some(Btn::Cancel), Some(Btn::Ok)]);
-    let width = pad * 2
-        + order.iter().map(|b| if b.is_some() { btn } else { gap }).sum::<i32>();
-    let height = btn + pad * 2;
-
     let margin = s(8.0);
     let y = if sel.bottom + margin + height <= screen_h {
         sel.bottom + margin
@@ -53,6 +58,41 @@ pub fn layout(sel: RECT, screen_w: i32, screen_h: i32, scale: f32) -> Layout {
         (sel.bottom - margin - height).max(0)
     };
     let x = sel.left.min(screen_w - width).max(0);
+    l.shift(x, y);
+    l
+}
+
+impl Layout {
+    fn shift(&mut self, dx: i32, dy: i32) {
+        let mv = |r: &mut RECT| {
+            r.left += dx;
+            r.right += dx;
+            r.top += dy;
+            r.bottom += dy;
+        };
+        mv(&mut self.bar);
+        for (_, r) in &mut self.buttons {
+            mv(r);
+        }
+    }
+}
+
+/// Barre placée en (0, 0).
+fn layout_inner(with_select: bool, scale: f32) -> Layout {
+    let s = |v: f32| (v * scale).round() as i32;
+    let btn = s(34.0);
+    let pad = s(4.0);
+    let gap = s(10.0);
+    let mut order: Vec<Option<Btn>> = Vec::new();
+    if with_select {
+        order.extend([Some(Btn::Select), None]);
+    }
+    order.extend(Tool::ALL.iter().map(|t| Some(Btn::Tool(*t))));
+    order.extend([None, Some(Btn::Color), Some(Btn::Undo), None, Some(Btn::Cancel), Some(Btn::Ok)]);
+    let width = pad * 2
+        + order.iter().map(|b| if b.is_some() { btn } else { gap }).sum::<i32>();
+    let height = btn + pad * 2;
+    let (x, y) = (0, 0);
 
     let mut buttons = Vec::new();
     let mut cx = x + pad;
@@ -114,6 +154,7 @@ pub struct Look {
     pub color: u32,
     pub hover: Option<Btn>,
     pub can_undo: bool,
+    pub picking: bool,
 }
 
 pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
@@ -136,15 +177,27 @@ pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
     let lw = s(2.0);
     for (b, r) in &l.buttons {
         let inner = RECT { left: r.left + s(2.0), top: r.top + s(2.0), right: r.right - s(2.0), bottom: r.bottom - s(2.0) };
-        if *b == Btn::Tool(look.tool) {
+        let active = if look.picking { *b == Btn::Select } else { *b == Btn::Tool(look.tool) };
+        if active {
             fill(dc, &inner, ACCENT);
         } else if look.hover == Some(*b) {
             fill(dc, &inner, 0x00262B30);
         }
         let m = s(9.0);
         let (x0, y0, x1, y1) = (r.left + m, r.top + m, r.right - m, r.bottom - m);
-        let fg = if *b == Btn::Tool(look.tool) { 0x000D141D } else if *b == Btn::Undo && !look.can_undo { 0x007E858A } else { FG };
+        let fg = if active { 0x000D141D } else if *b == Btn::Undo && !look.can_undo { 0x007E858A } else { FG };
         match b {
+            Btn::Select => {
+                // Coins de viseur, comme l'icône de l'app.
+                let l = s(5.0);
+                with_pen(dc, fg, lw, || {
+                    for (x, y, dx, dy) in [(x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)] {
+                        MoveToEx(dc, x + dx * l, y, null_mut());
+                        LineTo(dc, x, y);
+                        LineTo(dc, x, y + dy * l);
+                    }
+                });
+            }
             Btn::Tool(Tool::Rect) => with_pen(dc, fg, lw, || {
                 Rectangle(dc, x0, y0 + s(2.0), x1, y1 - s(2.0));
             }),
@@ -200,8 +253,8 @@ pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
             Btn::Undo => glyph(dc, r, "\u{21B6}", fg, s(20.0)),
             Btn::Cancel => glyph(dc, r, "\u{2715}", fg, s(16.0)),
             Btn::Ok => {
-                fill(dc, &inner, 0x0050AF4C);
-                glyph(dc, r, "\u{2713}", 0x00FFFFFF, s(18.0));
+                fill(dc, &inner, ACCENT);
+                glyph(dc, r, "\u{2713}", 0x000D141D, s(18.0));
             }
         }
     }

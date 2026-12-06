@@ -26,7 +26,8 @@ Fermer la fenêtre (croix) laisse ScreenApp active dans la zone de notification 
 | Action | Par défaut |
 |---|---|
 | Capturer une zone (copiée dès la sélection) | `Impr. écran` |
-| Dessiner avant de valider | maintenir `Maj` en relâchant la souris |
+| Dessiner (barre d'outils affichée dès l'appui) | `1` à `6`, puis `S` pour revenir à la sélection |
+| Capturer tout l'écran avec les dessins | `Entrée` |
 | Capturer l'écran entier (tous les moniteurs) | `Ctrl` + `Impr. écran` |
 | Capturer la fenêtre active | `Alt` + `Impr. écran` |
 | GIF animé : choisir une zone, puis appuyer de nouveau pour arrêter (30 s max) | `Maj` + `Impr. écran` |
@@ -53,6 +54,10 @@ Une destination par type (images, fichiers et vidéos, texte), un bouton **Teste
 ### Publier une version
 
 Monter la version (Cargo.toml, res/screenapp.rc, res/screenapp.manifest, installer/screenapp.nsi), écrire `docs/releases/vX.Y.Z.md`, pousser sur `main`. L'action *Release* crée le tag et la release avec les notes, les captures de l'app et l'installateur. L'app la propose ensuite via son bouton Mise à jour.
+
+### Clic droit sur un fichier dans l'Explorateur
+
+« Envoyer avec ScreenApp » envoie le fichier vers la destination habituelle ou un hébergeur précis, et copie le lien. Sous Windows 11 : « Afficher plus d'options ».
 
 ### Envoyer vers… (clic droit sur l'icône)
 

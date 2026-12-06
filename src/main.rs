@@ -7,6 +7,7 @@
 mod annotate;
 mod autostart;
 mod capture;
+mod shellmenu;
 mod config;
 mod dxgi;
 mod history;
@@ -81,19 +82,30 @@ fn cfg() -> Config {
 /// Appelé après chaque changement de réglages.
 pub fn on_config_changed() {
     unsafe { refresh_tip(MAIN.load(Relaxed) as HWND) };
+    shellmenu::install();
     ui::refresh();
 }
 
 fn main() {
     log::install_panic_hook();
-    let background = std::env::args().any(|a| a == "--tray");
+    let upload_arg = shellmenu::args();
+    let background = std::env::args().any(|a| a == "--tray") || upload_arg.is_some();
     unsafe {
         // Une seule instance : relancer l'app rouvre simplement sa fenêtre.
         let mutex = CreateMutexW(null(), 1, wide("Local\\ScreenAppSingleInstance").as_ptr());
         let shooting = std::env::args().any(|a| a == "--shots");
         if !shooting && (mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS) {
             let other = FindWindowW(wide("ScreenAppMain").as_ptr(), null());
-            if !other.is_null() && !background {
+            if let (false, Some((dest, path))) = (other.is_null(), &upload_arg) {
+                // Clic droit « Envoyer avec ScreenApp » : on passe le fichier à l'instance déjà lancée.
+                let text: Vec<u16> = format!("{dest}\n{path}").encode_utf16().collect();
+                let cds = windows_sys::Win32::System::DataExchange::COPYDATASTRUCT {
+                    dwData: COPYDATA_UPLOAD,
+                    cbData: (text.len() * 2) as u32,
+                    lpData: text.as_ptr() as _,
+                };
+                SendMessageW(other, WM_COPYDATA, 0, &cds as *const _ as isize);
+            } else if !other.is_null() && !background {
                 AllowSetForegroundWindow(u32::MAX); // ASFW_ANY
                 PostMessageW(other, WM_COMMAND, CMD_OPEN, 0);
             }
@@ -165,6 +177,12 @@ fn main() {
             ui::open(hwnd, None);
         }
         update::check(hwnd, true);
+        if shots.is_none() {
+            shellmenu::install();
+        }
+        if let Some((dest, path)) = &upload_arg {
+            send_path(hwnd, dest, path);
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -404,7 +422,7 @@ unsafe fn do_capture(hwnd: HWND, mode: Mode) {
                 Mode::Full => "Écran",
                 Mode::Window => "Fenêtre",
             };
-            history::add(kind, &d.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), "");
+            history::add(kind, &d.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), "", Some(&img));
             if let Some(png) = d.data {
                 if c.auto_upload && c.image_dest != Dest::None {
                     start_upload(hwnd, c.image_dest.clone(), Kind::Image, d.name.clone(), png.clone(), false);
@@ -476,7 +494,7 @@ unsafe fn gif_done(hwnd: HWND, r: Result<(Vec<u8>, f32), String>) {
             output::copy_file(hwnd, &path);
             let size = data.len() as f32 / 1_048_576.0;
             log::line(&format!("GIF prêt : {} ({:.1} s, {:.1} Mo)", path.display(), secs, size));
-            history::add("GIF", &path.to_string_lossy(), "");
+            history::add("GIF", &path.to_string_lossy(), "", history::gif_first_frame(&data).as_ref());
             notify(
                 hwnd,
                 "GIF prêt",
@@ -618,9 +636,50 @@ unsafe fn send_last(hwnd: HWND) {
     }
 }
 
+thread_local! {
+    static PENDING_UPLOADS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Envoi demandé depuis le clic droit de l'Explorateur.
+/// `dest` : clé d'hébergeur, ou « default » pour la destination habituelle selon le type du fichier.
+unsafe fn send_path(hwnd: HWND, dest: &str, path: &str) {
+    log::line(&format!("Envoi depuis l'Explorateur : {path} -> {dest}"));
+    let ext = std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp");
+    let is_text = matches!(ext.as_str(), "txt" | "log" | "md" | "json" | "csv" | "ini" | "xml");
+    let c = config::get();
+    let (dest, kind) = if dest == "default" {
+        if is_image && c.image_dest != Dest::None {
+            (c.image_dest.clone(), Kind::Image)
+        } else if is_text {
+            (c.text_dest.clone(), Kind::Text)
+        } else {
+            (c.file_dest.clone(), Kind::File)
+        }
+    } else {
+        let d = Dest::from_key(dest);
+        let k = match d {
+            Dest::Imgur => Kind::Image,
+            Dest::PasteRs => Kind::Text,
+            _ if is_image => Kind::Image,
+            _ => Kind::File,
+        };
+        (d, k)
+    };
+    if dest == Dest::None {
+        notify_always(hwnd, "Aucun hébergeur choisi", "Choisis une destination dans l'onglet Envoi en ligne.");
+        return;
+    }
+    upload_path(hwnd, dest, kind, path);
+}
+
 pub unsafe fn send_file(hwnd: HWND, dest: Option<Dest>) {
     let dest = dest.unwrap_or_else(|| dest_for(Kind::File));
     let Some(path) = pick_file(hwnd) else { return };
+    upload_path(hwnd, dest, Kind::File, &path);
+}
+
+unsafe fn upload_path(hwnd: HWND, dest: Dest, kind: Kind, path: &str) {
     let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let limit: u64 = match dest {
         Dest::Litterbox => 1000 << 20,
@@ -634,7 +693,7 @@ pub unsafe fn send_file(hwnd: HWND, dest: Option<Dest>) {
         Ok(_) => match std::fs::read(&path) {
             Ok(data) => {
                 notify(hwnd, &format!("Envoi vers {}…", dest.name()), &name, None);
-                start_upload(hwnd, dest, Kind::File, name, data, false);
+                start_upload(hwnd, dest, kind, name, data, false);
             }
             Err(_) => notify_always(hwnd, "Lecture impossible", &name),
         },
@@ -737,8 +796,31 @@ unsafe fn on_command(hwnd: HWND, id: usize) {
     }
 }
 
+const COPYDATA_UPLOAD: usize = 0x5341_5550; // « SAUP »
+
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_COPYDATA => {
+            let cds = &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT);
+            if cds.dwData == COPYDATA_UPLOAD && !cds.lpData.is_null() {
+                let s = String::from_utf16_lossy(std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2));
+                if let Some((dest, path)) = s.split_once('\n') {
+                    let (dest, path) = (dest.to_string(), path.to_string());
+                    // Hors de SendMessage : l'Explorateur n'attend pas la fin de l'envoi.
+                    PENDING_UPLOADS.with(|p| p.borrow_mut().push((dest, path)));
+                    PostMessageW(hwnd, WM_APP + 7, 0, 0);
+                }
+                return 1;
+            }
+            0
+        }
+        m if m == WM_APP + 7 => {
+            let items = PENDING_UPLOADS.with(|p| std::mem::take(&mut *p.borrow_mut()));
+            for (dest, path) in items {
+                send_path(hwnd, &dest, &path);
+            }
+            0
+        }
         hotkeys::WM_HOTKEY_HIT => {
             log::line(&format!("Raccourci {} reçu ({})", wp, if lp == 1 { "relâchement" } else { "appui" }));
             match wp {

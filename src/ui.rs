@@ -184,6 +184,7 @@ struct Ui {
     tests: [Option<(String, bool)>; 3],
     customs: Vec<String>,
     history: Vec<crate::history::Entry>,
+    thumbs: std::collections::HashMap<String, Option<(u32, u32, Vec<u8>)>>,
 }
 
 thread_local! {
@@ -290,6 +291,7 @@ pub fn open(main: HWND, page: Option<Page>) {
                 tests: [None, None, None],
                 customs: Vec::new(),
                 history: Vec::new(),
+                thumbs: std::collections::HashMap::new(),
             })
         });
         let _ = welcome;
@@ -533,6 +535,24 @@ impl Painter<'_> {
         }
     }
 
+    /// Image BGRA ajustée dans r (proportions gardées, centrée).
+    unsafe fn image(&self, r: R, w: u32, h: u32, px: &[u8]) {
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U { width: w, height: h };
+        let Ok(bmp) = self.rt.CreateBitmap(size, Some(px.as_ptr() as _), w * 4, &props) else { return };
+        let k = (r.w / w as f32).min(r.h / h as f32);
+        let (dw, dh) = (w as f32 * k, h as f32 * k);
+        let d = R::new(r.x + (r.w - dw) / 2.0, r.y + (r.h - dh) / 2.0, dw, dh);
+        self.rt.DrawBitmap(&bmp, Some(&d.d2d()), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+    }
+
     unsafe fn card(&self, r: R) {
         self.fill(r, R_CARD, CARD);
         self.stroke(r, R_CARD, STROKE, 1.0);
@@ -635,7 +655,12 @@ unsafe fn render(u: &mut Ui) {
             }
             Page::History => {
                 u.history = crate::history::load();
-                draw_history(&mut p, content, &u.history)
+                for e in &u.history {
+                    if !e.thumb.is_empty() && !u.thumbs.contains_key(&e.thumb) {
+                        u.thumbs.insert(e.thumb.clone(), crate::history::load_thumb(&e.thumb));
+                    }
+                }
+                draw_history(&mut p, content, &u.history, &u.thumbs)
             }
             Page::About => draw_about(&mut p, content),
         }
@@ -782,7 +807,7 @@ unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
     y += 60.0 + 16.0;
 
     if y + 20.0 < WIN_H {
-        p.left("Maj en relâchant : dessiner avant de copier.   C pendant la sélection : copier la couleur.", &p.f.small, R::new(r.x, y, r.w, 20.0), SUBTLE);
+        p.left("Pendant la capture : 1 à 6 pour dessiner, S pour sélectionner, C pour copier une couleur.", &p.f.small, R::new(r.x, y, r.w, 20.0), SUBTLE);
     }
 }
 
@@ -854,7 +879,7 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
 
     // Tuiles d'options.
     let tiles: [(&str, &str, bool, Act); 6] = [
-        ("Toujours ouvrir le dessin", "Sinon : maintiens Maj en relâchant.", c.annotate, Act::ToggleAnnotate),
+        ("Barre de dessin dès l'appui", "Sinon : capture directe, Maj pour dessiner.", c.capture_toolbar, Act::ToggleAnnotate),
         ("Son de capture", "Un petit déclic à chaque capture.", c.sound, Act::ToggleSound),
         ("Afficher le curseur", "La souris apparaît sur l'image.", c.cursor, Act::ToggleCursor),
         ("Masquer les icônes du bureau", "Le temps de la capture seulement.", c.hide_icons, Act::ToggleHideIcons),
@@ -1028,30 +1053,38 @@ unsafe fn draw_upload(
     edit
 }
 
-unsafe fn draw_history(p: &mut Painter, r: R, items: &[crate::history::Entry]) {
+unsafe fn draw_history(
+    p: &mut Painter,
+    r: R,
+    items: &[crate::history::Entry],
+    thumbs: &std::collections::HashMap<String, Option<(u32, u32, Vec<u8>)>>,
+) {
     page_header(p, r, "Historique", "Tes dernières captures, GIF et liens envoyés.");
     if !items.is_empty() {
-        p.button(R::new(r.x + r.w - 120.0, 30.0, 120.0, 34.0), "Effacer", None, false, Act::HistClear);
+        p.button(R::new(r.x + r.w - 110.0, 30.0, 110.0, 32.0), "Effacer", None, false, Act::HistClear);
     }
     if items.is_empty() {
-        let card = R::new(r.x, 112.0, r.w, 120.0);
+        let card = R::new(r.x, 108.0, r.w, 120.0);
         p.card(card);
         p.center("Rien pour l'instant : tes prochaines captures apparaîtront ici.", &p.f.body, card, MUTED);
         return;
     }
-    let rh = 54.0;
-    let mut y = 108.0;
+    let rh = 64.0;
+    let mut y = 104.0;
     for (i, e) in items.iter().enumerate() {
         if y + rh > WIN_H - 12.0 {
             break;
         }
-        let row = R::new(r.x, y, r.w, rh - 6.0);
-        p.fill(row, R_CARD, CARD);
-        p.stroke(row, R_CARD, STROKE, 1.0);
-        // Badge du type.
-        let badge = R::new(row.x + 12.0, row.y + 12.0, 70.0, 24.0);
-        p.stroke(badge, 4.0, if e.kind == "GIF" { ACCENT } else { OFF }, 1.0);
-        p.center(&e.kind, &p.f.label, badge, if e.kind == "GIF" { ACCENT } else { MUTED });
+        let row = R::new(r.x, y, r.w, rh - 8.0);
+        p.card(row);
+        // Miniature (ou type du contenu s'il n'y en a pas).
+        let th = R::new(row.x + 8.0, row.y + 6.0, 72.0, row.h - 12.0);
+        p.fill(th, 4.0, FIELD);
+        match thumbs.get(&e.thumb).and_then(|t| t.as_ref()) {
+            Some((w, h, px)) => p.image(th.inset(1.0, 1.0), *w, *h, px),
+            None => p.center(&e.kind.to_uppercase(), &p.f.label, th, SUBTLE),
+        }
+        p.stroke(th, 4.0, STROKE, 1.0);
         let name = if !e.path.is_empty() {
             std::path::Path::new(&e.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| e.path.clone())
         } else if !e.link.is_empty() {
@@ -1059,22 +1092,28 @@ unsafe fn draw_history(p: &mut Painter, r: R, items: &[crate::history::Entry]) {
         } else {
             "Presse-papiers seulement".to_string()
         };
-        p.left(&name, &p.f.body_bold, R::new(row.x + 96.0, row.y + 4.0, row.w - 96.0 - 250.0, 22.0), TEXT);
-        let sub = if e.link.is_empty() { e.when.clone() } else { format!("{} · {}", e.when, e.link) };
-        p.left(&sub, &p.f.small, R::new(row.x + 96.0, row.y + 24.0, row.w - 96.0 - 250.0, 18.0), MUTED);
+        let tx = row.x + 94.0;
+        let tw = row.w - 94.0 - 250.0;
+        p.left(&name, &p.f.body_bold, R::new(tx, row.y + 8.0, tw, 20.0), TEXT);
+        let mut sub = format!("{} · {}", e.kind, e.when);
+        if !e.link.is_empty() {
+            sub += &format!(" · {}", e.link);
+        }
+        p.left(&sub, &p.f.small, R::new(tx, row.y + 28.0, tw, 18.0), if e.kind == "GIF" { ACCENT } else { MUTED });
         let mut bx = row.x + row.w - 12.0;
+        let by = row.y + (row.h - 32.0) / 2.0;
         let exists = !e.path.is_empty() && std::path::Path::new(&e.path).exists();
         if !e.link.is_empty() {
-            bx -= 92.0;
-            p.button(R::new(bx, row.y + 8.0, 92.0, 32.0), "Lien", Some(IC_LINK), false, Act::HistCopy(i));
+            bx -= 84.0;
+            p.button(R::new(bx, by, 84.0, 32.0), "Lien", Some(IC_LINK), false, Act::HistCopy(i));
             bx -= 8.0;
         }
         if exists {
-            bx -= 72.0;
-            p.button(R::new(bx, row.y + 8.0, 72.0, 32.0), "Dossier", None, false, Act::HistFolder(i));
+            bx -= 76.0;
+            p.button(R::new(bx, by, 76.0, 32.0), "Dossier", None, false, Act::HistFolder(i));
             bx -= 8.0;
             bx -= 72.0;
-            p.button(R::new(bx, row.y + 8.0, 72.0, 32.0), "Ouvrir", None, false, Act::HistOpen(i));
+            p.button(R::new(bx, by, 72.0, 32.0), "Ouvrir", None, false, Act::HistOpen(i));
         }
         y += rh;
     }
@@ -1251,7 +1290,7 @@ unsafe fn act(a: Act) {
                 config::update(|c| c.folder = dir);
             }
         }
-        Act::ToggleAnnotate => config::update(|c| c.annotate = !c.annotate),
+        Act::ToggleAnnotate => config::update(|c| c.capture_toolbar = !c.capture_toolbar),
         Act::ToggleNotify => config::update(|c| c.notify = !c.notify),
         Act::ToggleAutostart => crate::autostart::set_enabled(!crate::autostart::is_enabled()),
         Act::ToggleSnip => crate::autostart::set_snipping_on_printscreen(!crate::autostart::snipping_on_printscreen()),
