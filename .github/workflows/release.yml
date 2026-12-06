@@ -1,38 +1,128 @@
-# Publie une version : pousser un tag vX.Y.Z construit l'installateur et crée la release GitHub.
+# Publie une version automatiquement : quand la version de Cargo.toml change sur main
+# et qu'aucune release vX.Y.Z n'existe, on construit l'installateur, on photographie
+# l'app sur Windows et on crée la release (notes : docs/releases/vX.Y.Z.md).
 # L'app lit la dernière release pour son bouton « Mise à jour ».
 name: Release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      exists: ${{ steps.v.outputs.exists }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if gh release view "v$VERSION" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: check
+    if: needs.check.outputs.exists == 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - name: Outils (Rust Windows, MinGW, NSIS)
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-mingw-w64-x86-64 nsis
           rustup target add x86_64-pc-windows-gnu
-
       - name: Compiler
         run: cargo build --release
-
       - name: Installateur
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
           mkdir -p dist
-          cd installer && makensis -V2 -DVERSION="$VERSION" screenapp.nsi
+          cd installer && makensis -V2 -DVERSION="${{ needs.check.outputs.version }}" screenapp.nsi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build
+          path: |
+            dist/ScreenApp-Setup-*.exe
+            target/x86_64-pc-windows-gnu/release/ScreenApp.exe
 
+  shots:
+    needs: [check, build]
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: build
+      - name: Captures de l'app
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Recurse -Filter ScreenApp.exe | Select-Object -First 1
+          $p = Start-Process $exe.FullName -ArgumentList '--shots', "$PWD\shots" -PassThru
+          if (-not $p.WaitForExit(60000)) { $p.Kill() }
+          Get-ChildItem shots
+          Get-Content "$env:APPDATA\ScreenApp\screenapp.log" -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shots
+          path: shots/*.png
+
+  release:
+    needs: [check, build, shots]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: build
+          path: build
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: shots
+          path: shots
+      - name: Notes de version
+        run: |
+          V="${{ needs.check.outputs.version }}"
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/v$V"
+          {
+            echo "<p align=\"center\"><img src=\"https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/res/logo.png\" width=\"96\"></p>"
+            echo
+            if [ -f "docs/releases/v$V.md" ]; then cat "docs/releases/v$V.md"; fi
+            if ls shots/*.png >/dev/null 2>&1; then
+              echo
+              echo "## Aperçu"
+              echo
+              for n in accueil capture raccourcis envoi a-propos; do
+                if [ -f "shots/$n.png" ]; then echo "<img src=\"$URL/$n.png\" width=\"720\">"; echo; fi
+              done
+            fi
+            echo
+            echo "## Installation"
+            echo
+            echo "Télécharge **ScreenApp-Setup-$V.exe** ci-dessous et lance-le (pas besoin de droits administrateur)."
+            echo "Si ScreenApp est déjà installée, le bouton **Mise à jour** de l'onglet À propos s'occupe de tout."
+          } > notes.md
+          cat notes.md
       - name: Publier la release
         uses: softprops/action-gh-release@v2
         with:
-          name: ScreenApp ${{ github.ref_name }}
-          files: dist/ScreenApp-Setup-*.exe
-          generate_release_notes: true
+          tag_name: v${{ needs.check.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: ScreenApp ${{ needs.check.outputs.version }}
+          body_path: notes.md
+          make_latest: true
+          files: |
+            build/dist/ScreenApp-Setup-*.exe
+            shots/*.png
