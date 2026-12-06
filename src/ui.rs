@@ -1511,3 +1511,61 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
+
+/// Mode `--shots <dossier>` : photographie chaque page de la fenêtre (pour les notes de version).
+pub fn shots(main: HWND, dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let pages = [
+        (Page::Home, "accueil"),
+        (Page::Capture, "capture"),
+        (Page::Keys, "raccourcis"),
+        (Page::Upload, "envoi"),
+        (Page::About, "a-propos"),
+    ];
+    unsafe {
+        for (page, name) in pages {
+            open(main, Some(page));
+            let Some(h) = with(|u| u.hwnd) else { return };
+            SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            InvalidateRect(h, null(), 0);
+            pump(700);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut rc);
+            let mut pt = POINT { x: 0, y: 0 };
+            ClientToScreen(h, &mut pt);
+            let (cw, ch) = (rc.right, rc.bottom);
+            let screen = GetDC(null_mut());
+            let mem = CreateCompatibleDC(screen);
+            let bmp = CreateCompatibleBitmap(screen, cw, ch);
+            let old = SelectObject(mem, bmp);
+            BitBlt(mem, 0, 0, cw, ch, screen, pt.x, pt.y, SRCCOPY | CAPTUREBLT);
+            let mut bi = crate::capture::bitmap_info(cw, ch);
+            let mut px = vec![0u8; (cw * ch * 4) as usize];
+            GetDIBits(mem, bmp, 0, ch as u32, px.as_mut_ptr() as _, &mut bi, DIB_RGB_COLORS);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            ReleaseDC(null_mut(), screen);
+            for p in px.chunks_mut(4) {
+                p[3] = 255;
+            }
+            let img = crate::capture::Image { x: 0, y: 0, w: cw, h: ch, px };
+            if let Some(png) = crate::output::encode_png(&img) {
+                let _ = std::fs::write(dir.join(format!("{name}.png")), png);
+                crate::log::line(&format!("Capture de page : {name} ({cw}x{ch})"));
+            }
+        }
+    }
+}
+
+unsafe fn pump(ms: u64) {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    let mut msg: MSG = std::mem::zeroed();
+    while std::time::Instant::now() < end {
+        while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}

@@ -123,8 +123,12 @@ fn main() {
         }
         MAIN.store(hwnd as isize, Relaxed);
 
-        let first_run = Config::load().is_none();
-        let config = Config::load().unwrap_or_default();
+        let shots = std::env::args().skip_while(|a| a != "--shots").nth(1);
+        let first_run = Config::load().is_none() && shots.is_none();
+        let mut config = Config::load().unwrap_or_default();
+        if shots.is_some() {
+            config.welcome_done = true;
+        }
         config.save();
         hotkeys::set(config.hotkeys());
         config::set_current(config.clone());
@@ -136,6 +140,11 @@ fn main() {
             autostart::snipping_on_printscreen()
         ));
 
+        if let Some(dir) = shots {
+            ui::shots(hwnd, std::path::Path::new(&dir));
+            CloseHandle(mutex);
+            return;
+        }
         add_tray_icon(hwnd);
         if hotkeys::start(hwnd) {
             log::line("Hook clavier installé");
