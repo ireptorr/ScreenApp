@@ -351,17 +351,20 @@ unsafe fn draw_viewer(p: &mut Painter, v: &mut Viewer, dpi: f32) {
     p.button(R::new(x0, 20.0, 104.0, 34.0), "Retour", Some(IC_BACK), false, Act::ViewBack);
     let name = std::path::Path::new(&v.entry.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tx = x0 + 120.0;
-    let tw = wdt - 120.0 - 330.0;
+    let tw = wdt - 120.0;
     p.left(&name, &p.f.body_bold, R::new(tx, 18.0, tw, 20.0), P().text);
     p.left(&format!("{} × {} · {} · {}", v.img.w, v.img.h, v.format.ext().to_uppercase(), v.entry.when), &p.f.small_line, R::new(tx, 38.0, tw, 18.0), P().muted);
-    let zx = x0 + wdt - 324.0;
-    p.button(R::new(zx, 20.0, 34.0, 34.0), "\u{2212}", None, false, Act::ViewZoom(0));
-    v.canvas = R::new(x0, 70.0, wdt, WIN_H - 70.0 - 96.0);
+    v.canvas = R::new(x0, 70.0, wdt, WIN_H - 70.0 - 56.0 - 50.0);
     let k = v.scale();
-    p.center(&format!("{:.0} %", k * v.s * 100.0), &p.f.body_bold, R::new(zx + 34.0, 20.0, 60.0, 34.0), P().text);
-    p.button(R::new(zx + 94.0, 20.0, 34.0, 34.0), "+", None, false, Act::ViewZoom(1));
-    p.chip(R::new(zx + 136.0, 20.0, 96.0, 34.0), "Ajuster", v.zoom <= 0.0, Act::ViewZoom(2));
-    p.chip(R::new(zx + 240.0, 20.0, 84.0, 34.0), "100 %", v.zoom == 1.0, Act::ViewZoom(3));
+    // Zoom sous l'image, à droite ; l'aide à gauche.
+    let zy = v.canvas.y + v.canvas.h + 8.0;
+    let zx = x0 + wdt - 324.0;
+    p.button(R::new(zx, zy, 34.0, 32.0), "\u{2212}", None, false, Act::ViewZoom(0));
+    p.center(&format!("{:.0} %", k * v.s * 100.0), &p.f.body_bold, R::new(zx + 34.0, zy, 60.0, 32.0), P().text);
+    p.button(R::new(zx + 94.0, zy, 34.0, 32.0), "+", None, false, Act::ViewZoom(1));
+    p.chip(R::new(zx + 136.0, zy, 96.0, 32.0), "Ajuster", v.zoom <= 0.0, Act::ViewZoom(2));
+    p.chip(R::new(zx + 240.0, zy, 84.0, 32.0), "100 %", v.zoom == 1.0, Act::ViewZoom(3));
+    p.left("Molette : zoom · Glisser : déplacer", &p.f.small_line, R::new(x0, zy, wdt - 336.0, 32.0), P().subtle);
 
     // Zone d'image.
     let c = v.canvas;
@@ -398,7 +401,6 @@ unsafe fn draw_viewer(p: &mut Painter, v: &mut Viewer, dpi: f32) {
     p.button(R::new(x0 + 252.0, by, 112.0, 36.0), "Dossier", Some(IC_FOLDER), false, Act::ViewFolder);
     p.button(R::new(x0 + 372.0, by, 112.0, 36.0), "Windows", Some(IC_OPEN), false, Act::ViewExternal);
     p.button(R::new(x0 + wdt - 124.0, by, 124.0, 36.0), "Supprimer", Some(IC_DELETE), false, Act::ViewDelete);
-    p.center("Molette : zoom · Glisser : déplacer · Échap : retour", &p.f.small_line, R::new(x0, c.y + c.h + 4.0, wdt, 18.0), P().subtle);
 }
 
 /// Supprime une capture : fichier à la corbeille (récupérable) et entrée retirée de l'historique.
@@ -1243,7 +1245,7 @@ unsafe fn draw_tour(p: &mut Painter, step: usize) {
     p.stroke(t, R_CARD + 2.0, P().accent, 2.0);
 
     // Bulle : sous la zone si possible, sinon au-dessus, sinon à droite, sinon dedans.
-    let (bw, bh) = (330.0, 168.0);
+    let (bw, bh) = (372.0, 168.0);
     let x = (t.x + t.w / 2.0 - bw / 2.0).clamp(12.0, WIN_W - bw - 12.0);
     let (bx, by) = if t.y + t.h + 12.0 + bh <= WIN_H - 8.0 {
         (x, t.y + t.h + 12.0)
@@ -1269,7 +1271,7 @@ unsafe fn draw_tour(p: &mut Painter, step: usize) {
         p.button(R::new(b.x + 16.0, yb, 84.0, 30.0), "Passer", None, false, Act::TourSkip);
     }
     if step > 0 {
-        p.button(R::new(b.x + b.w - 16.0 - 112.0 - 8.0 - 104.0, yb, 104.0, 30.0), "Précédent", None, false, Act::TourPrev);
+        p.button(R::new(b.x + b.w - 16.0 - 112.0 - 8.0 - 112.0, yb, 112.0, 30.0), "Précédent", None, false, Act::TourPrev);
     }
     p.button(
         R::new(b.x + b.w - 16.0 - 112.0, yb, 112.0, 30.0),
@@ -1413,7 +1415,7 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
 
     // Tuiles d'options.
     let tiles: [(&str, &str, bool, Act); 6] = [
-        ("Barre de dessin dès l'appui", "Sinon : capture directe, Maj pour dessiner.", c.capture_toolbar, Act::ToggleAnnotate),
+        ("Barre de dessin dès l'appui", "Sinon, Maj pour dessiner.", c.capture_toolbar, Act::ToggleAnnotate),
         ("Son de capture", "Un petit déclic à chaque capture.", c.sound, Act::ToggleSound),
         ("Afficher le curseur", "La souris apparaît sur l'image.", c.cursor, Act::ToggleCursor),
         ("Masquer les icônes du bureau", "Le temps de la capture seulement.", c.hide_icons, Act::ToggleHideIcons),
@@ -1639,31 +1641,28 @@ unsafe fn draw_history(
         } else {
             "Presse-papiers seulement".to_string()
         };
-        let tx = row.x + 94.0;
-        let tw = row.w - 94.0 - 290.0;
-        p.left(&name, &p.f.body_bold, R::new(tx, row.y + 8.0, tw, 20.0), P().text);
-        let mut sub = format!("{} · {}", kind_label(e), e.when);
-        if !e.link.is_empty() {
-            sub += &format!(" · {}", e.link);
-        }
-        p.left(&sub, &p.f.small_line, R::new(tx, row.y + 28.0, tw, 18.0), if e.kind == "GIF" { P().accent } else { P().muted });
+        // Boutons à droite d'abord : le nom prend toute la place qui reste.
         let mut bx = row.x + row.w - 12.0;
         let by = row.y + (row.h - 32.0) / 2.0;
         bx -= 32.0;
         p.button(R::new(bx, by, 32.0, 32.0), "", Some(IC_DELETE), false, Act::HistDelete(i));
-        bx -= 8.0;
+        if exists {
+            bx -= 40.0;
+            p.button(R::new(bx, by, 32.0, 32.0), "", Some(IC_FOLDER), false, Act::HistFolder(i));
+        }
         if !e.link.is_empty() {
-            bx -= 84.0;
-            p.button(R::new(bx, by, 84.0, 32.0), "Lien", Some(IC_LINK), false, Act::HistCopy(i));
-            bx -= 8.0;
+            bx -= 40.0;
+            p.button(R::new(bx, by, 32.0, 32.0), "", Some(IC_LINK), false, Act::HistCopy(i));
         }
         if exists {
-            bx -= 76.0;
-            p.button(R::new(bx, by, 76.0, 32.0), "Dossier", None, false, Act::HistFolder(i));
-            bx -= 8.0;
-            bx -= 72.0;
+            bx -= 80.0;
             p.button(R::new(bx, by, 72.0, 32.0), "Ouvrir", None, false, Act::HistOpen(i));
         }
+        let tx = row.x + 94.0;
+        let tw = bx - tx - 12.0;
+        p.left(&name, &p.f.body_bold, R::new(tx, row.y + 8.0, tw, 20.0), P().text);
+        let sub = format!("{} · {}", kind_label(e), e.when);
+        p.left(&sub, &p.f.small_line, R::new(tx, row.y + 28.0, tw, 18.0), if e.kind == "GIF" { P().accent } else { P().muted });
         y += rh;
     }
 }
