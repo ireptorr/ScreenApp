@@ -1,0 +1,38 @@
+# Publie une version : pousser un tag vX.Y.Z construit l'installateur et crée la release GitHub.
+# L'app lit la dernière release pour son bouton « Mise à jour ».
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Outils (Rust Windows, MinGW, NSIS)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 nsis
+          rustup target add x86_64-pc-windows-gnu
+
+      - name: Compiler
+        run: cargo build --release
+
+      - name: Installateur
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          cd installer && makensis -V2 -DVERSION="$VERSION" screenapp.nsi
+
+      - name: Publier la release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ScreenApp ${{ github.ref_name }}
+          files: dist/ScreenApp-Setup-*.exe
+          generate_release_notes: true
