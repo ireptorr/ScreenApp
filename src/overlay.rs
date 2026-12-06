@@ -31,11 +31,93 @@ const SWATCHES: [u32; 12] = [
     rgb(0xFF, 0xFF, 0xFF), rgb(0x9C, 0xA3, 0xAF), rgb(0x37, 0x41, 0x51), rgb(0x00, 0x00, 0x00),
 ];
 
+// Couleurs de la palette (tokens DESIGN.md en COLORREF 0x00BBGGRR).
+const PAL_BG: u32 = 0x00141719; // CARD #191714
+const PAL_STROKE: u32 = 0x0025292D; // STROKE #2D2925
+const PAL_FIELD: u32 = 0x001A1D21; // CARD_HOVER #211D1A
+const PAL_TEXT: u32 = 0x00EAEEF1; // TEXT
+const PAL_MUTED: u32 = 0x007E858A; // SUBTLE
+
 /// Ce qu'on peut cliquer dans la palette.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum PalHit {
     Swatch(u32),
-    Custom,
+    Recent(Option<u32>),
+    Sv,
+    Hue,
+    Hex,
+    Pipette,
+}
+
+thread_local! {
+    /// Couleurs personnalisées récentes (les plus récentes d'abord), gardées dans les réglages.
+    static RECENT: RefCell<Option<Vec<u32>>> = const { RefCell::new(None) };
+}
+
+fn recent() -> Vec<u32> {
+    RECENT.with(|r| r.borrow_mut().get_or_insert_with(|| crate::config::get().recent_colors.clone()).clone())
+}
+
+/// Ajoute une couleur hors pastilles aux récentes (6 au plus) et l'enregistre.
+fn push_recent(c: u32) {
+    if SWATCHES.contains(&c) {
+        return;
+    }
+    let mut v = recent();
+    v.retain(|x| *x != c);
+    v.insert(0, c);
+    v.truncate(6);
+    RECENT.with(|r| *r.borrow_mut() = Some(v.clone()));
+    crate::config::update(|cfg| cfg.recent_colors = v);
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
+    let h = (h.rem_euclid(360.0)) / 60.0;
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    let f = |t: f32| ((t + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    (f(r), f(g), f(b))
+}
+
+fn colorref_to_hsv(c: u32) -> (f32, f32, f32) {
+    let (r, g, b) = ((c & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, ((c >> 16) & 0xFF) as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d == 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    (h, if max == 0.0 { 0.0 } else { d / max }, max)
+}
+
+fn hex_of(c: u32) -> String {
+    format!("{:02X}{:02X}{:02X}", c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF)
+}
+
+fn parse_hex(t: &str) -> Option<u32> {
+    let t = t.trim().trim_start_matches('#');
+    let full: String = match t.len() {
+        3 => t.chars().flat_map(|c| [c, c]).collect(),
+        6 => t.to_string(),
+        _ => return None,
+    };
+    let v = u32::from_str_radix(&full, 16).ok()?;
+    Some(rgb((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF))
 }
 
 /// Disposition de la palette : sous le bouton couleur de la barre.
@@ -46,57 +128,175 @@ fn palette_layout(st: &State) -> Option<(RECT, Vec<(PalHit, RECT)>)> {
     let l = toolbar_layout(st)?;
     let (_, btn) = l.buttons.iter().find(|(b, _)| *b == Btn::Color)?;
     let s = |v: f32| (v * st.scale).round() as i32;
-    let (sw, gap, pad) = (s(26.0), s(6.0), s(8.0));
+    let (sw, gap, pad) = (s(26.0), s(6.0), s(10.0));
     let cols = 6;
-    let w = pad * 2 + cols * sw + (cols - 1) * gap;
-    let h = pad * 2 + 2 * sw + gap + gap + s(28.0);
+    let inner = cols * sw + (cols - 1) * gap;
+    let w = pad * 2 + inner;
+    let (sv_h, hue_h, row_h, label_h) = (s(120.0), s(14.0), s(30.0), s(18.0));
+    let h = pad + 2 * sw + gap + s(10.0) + label_h + sw + s(12.0) + sv_h + s(10.0) + hue_h + s(12.0) + row_h + pad;
     let x = (btn.left - w / 2 + (btn.right - btn.left) / 2).clamp(0, (st.w - w).max(0));
     let below = l.bar.bottom + s(6.0);
     let y = if below + h <= st.h { below } else { (l.bar.top - s(6.0) - h).max(0) };
+    let rc = |l: i32, t: i32, w: i32, h: i32| RECT { left: l, top: t, right: l + w, bottom: t + h };
     let mut items = Vec::new();
+    let x0 = x + pad;
+    let mut yy = y + pad;
     for (i, c) in SWATCHES.iter().enumerate() {
         let (cx, cy) = ((i as i32) % cols, (i as i32) / cols);
-        let left = x + pad + cx * (sw + gap);
-        let top = y + pad + cy * (sw + gap);
-        items.push((PalHit::Swatch(*c), RECT { left, top, right: left + sw, bottom: top + sw }));
+        items.push((PalHit::Swatch(*c), rc(x0 + cx * (sw + gap), yy + cy * (sw + gap), sw, sw)));
     }
-    let ct = y + pad + 2 * (sw + gap);
-    items.push((PalHit::Custom, RECT { left: x + pad, top: ct, right: x + w - pad, bottom: ct + s(28.0) }));
-    Some((RECT { left: x, top: y, right: x + w, bottom: y + h }, items))
+    yy += 2 * sw + gap + s(10.0) + label_h;
+    let rec = recent();
+    for i in 0..cols as usize {
+        items.push((PalHit::Recent(rec.get(i).copied()), rc(x0 + i as i32 * (sw + gap), yy, sw, sw)));
+    }
+    yy += sw + s(12.0);
+    items.push((PalHit::Sv, rc(x0, yy, inner, sv_h)));
+    yy += sv_h + s(10.0);
+    items.push((PalHit::Hue, rc(x0, yy, inner, hue_h)));
+    yy += hue_h + s(12.0);
+    // Aperçu + champ hexadécimal + pipette.
+    items.push((PalHit::Hex, rc(x0 + row_h + gap, yy, inner - 2 * (row_h + gap), row_h)));
+    items.push((PalHit::Pipette, rc(x0 + inner - row_h, yy, row_h, row_h)));
+    Some((rc(x, y, w, h), items))
+}
+
+unsafe fn fill(b: HDC, r: &RECT, c: u32) {
+    let br = CreateSolidBrush(c);
+    FillRect(b, r, br);
+    DeleteObject(br);
+}
+
+unsafe fn frame(b: HDC, r: &RECT, c: u32) {
+    let br = CreateSolidBrush(c);
+    FrameRect(b, r, br);
+    DeleteObject(br);
+}
+
+unsafe fn grow(r: &RECT, d: i32) -> RECT {
+    RECT { left: r.left - d, top: r.top - d, right: r.right + d, bottom: r.bottom + d }
+}
+
+/// Anneau blanc cerclé de noir (repère lisible sur toutes les couleurs).
+unsafe fn ring(b: HDC, cx: i32, cy: i32, rad: i32) {
+    let old_brush = SelectObject(b, GetStockObject(NULL_BRUSH));
+    for (w, c, r) in [(3, 0x00000000u32, rad), (1, 0x00FFFFFF, rad)] {
+        let pen = CreatePen(PS_SOLID, w, c);
+        let op = SelectObject(b, pen);
+        Ellipse(b, cx - r, cy - r, cx + r + 1, cy + r + 1);
+        SelectObject(b, op);
+        DeleteObject(pen);
+    }
+    SelectObject(b, old_brush);
+}
+
+unsafe fn pal_text(b: HDC, st: &State, r: RECT, t: &str, c: u32, size: f32, flags: u32) {
+    let font = make_font((size * st.scale) as i32 + 1, FW_NORMAL as i32, "Segoe UI");
+    let of = SelectObject(b, font);
+    SetBkMode(b, TRANSPARENT as _);
+    SetTextColor(b, c);
+    let mut w = wide(t);
+    let mut rr = r;
+    DrawTextW(b, w.as_mut_ptr(), -1, &mut rr, flags | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(b, of);
+    DeleteObject(font);
 }
 
 unsafe fn draw_palette(st: &State, b: HDC) {
     let Some((area, items)) = palette_layout(st) else { return };
-    let bg = CreateSolidBrush(0x00141719);
-    FillRect(b, &area, bg);
-    DeleteObject(bg);
-    let border = CreateSolidBrush(0x0025292D);
-    FrameRect(b, &area, border);
-    DeleteObject(border);
+    fill(b, &area, PAL_BG);
+    frame(b, &area, PAL_STROKE);
+    let (h, sat, val) = st.hsv;
     for (hit, r) in items {
         match hit {
-            PalHit::Swatch(c) => {
-                let br = CreateSolidBrush(c);
-                FillRect(b, &r, br);
-                DeleteObject(br);
-                let fr = CreateSolidBrush(if c == st.color { ACCENT } else { 0x0025292D });
-                FrameRect(b, &r, fr);
+            PalHit::Swatch(c) | PalHit::Recent(Some(c)) => {
+                fill(b, &r, c);
+                frame(b, &r, if c == st.color { ACCENT } else { PAL_STROKE });
                 if c == st.color {
-                    FrameRect(b, &RECT { left: r.left - 2, top: r.top - 2, right: r.right + 2, bottom: r.bottom + 2 }, fr);
+                    frame(b, &grow(&r, 2), ACCENT);
                 }
-                DeleteObject(fr);
+                if let PalHit::Recent(_) = hit {
+                    if r.left - area.left < (20.0 * st.scale) as i32 {
+                        let lr = RECT { left: r.left, top: r.top - (20.0 * st.scale) as i32, right: area.right - 10, bottom: r.top - (2.0 * st.scale) as i32 };
+                        pal_text(b, st, lr, &crate::i18n::tr("Récentes"), PAL_MUTED, 11.0, DT_LEFT);
+                    }
+                }
             }
-            PalHit::Custom => {
-                let br = CreateSolidBrush(0x001A1D21);
-                FillRect(b, &r, br);
-                DeleteObject(br);
-                let font = make_font((12.0 * st.scale) as i32 + 1, FW_NORMAL as i32, "Segoe UI");
+            PalHit::Recent(None) => {
+                frame(b, &r, PAL_STROKE);
+                if r.left - area.left < (20.0 * st.scale) as i32 {
+                    let lr = RECT { left: r.left, top: r.top - (20.0 * st.scale) as i32, right: area.right - 10, bottom: r.top - (2.0 * st.scale) as i32 };
+                    pal_text(b, st, lr, &crate::i18n::tr("Récentes"), PAL_MUTED, 11.0, DT_LEFT);
+                }
+            }
+            PalHit::Sv => {
+                let (w, hh) = (r.right - r.left, r.bottom - r.top);
+                let mut px = vec![255u8; (w * hh * 4) as usize];
+                for y in 0..hh {
+                    let v = 1.0 - y as f32 / (hh - 1).max(1) as f32;
+                    for x in 0..w {
+                        let s = x as f32 / (w - 1).max(1) as f32;
+                        let (rr, gg, bb) = hsv_to_rgb(h, s, v);
+                        let i = ((y * w + x) * 4) as usize;
+                        px[i] = bb;
+                        px[i + 1] = gg;
+                        px[i + 2] = rr;
+                    }
+                }
+                let surf = Surface::new(w, hh, Some(&px));
+                BitBlt(b, r.left, r.top, w, hh, surf.dc, 0, 0, SRCCOPY);
+                frame(b, &r, PAL_STROKE);
+                let cx = r.left + (sat * (w - 1) as f32) as i32;
+                let cy = r.top + ((1.0 - val) * (hh - 1) as f32) as i32;
+                ring(b, cx, cy, (6.0 * st.scale) as i32);
+            }
+            PalHit::Hue => {
+                let (w, hh) = (r.right - r.left, r.bottom - r.top);
+                let mut px = vec![255u8; (w * hh * 4) as usize];
+                for x in 0..w {
+                    let (rr, gg, bb) = hsv_to_rgb(x as f32 / (w - 1).max(1) as f32 * 360.0, 1.0, 1.0);
+                    for y in 0..hh {
+                        let i = ((y * w + x) * 4) as usize;
+                        px[i] = bb;
+                        px[i + 1] = gg;
+                        px[i + 2] = rr;
+                    }
+                }
+                let surf = Surface::new(w, hh, Some(&px));
+                BitBlt(b, r.left, r.top, w, hh, surf.dc, 0, 0, SRCCOPY);
+                let mx = r.left + (h / 360.0 * (w - 1) as f32) as i32;
+                let m = RECT { left: mx - 3, top: r.top - 3, right: mx + 4, bottom: r.bottom + 3 };
+                frame(b, &m, 0x00000000);
+                frame(b, &grow(&m, -1), 0x00FFFFFF);
+            }
+            PalHit::Hex => {
+                // Aperçu de la couleur à gauche du champ.
+                let side = r.bottom - r.top;
+                let gap = r.left - (area.left + (10.0 * st.scale).round() as i32) - side;
+                let pv = RECT { left: r.left - gap - side, top: r.top, right: r.left - gap, bottom: r.bottom };
+                fill(b, &pv, st.color);
+                frame(b, &pv, PAL_STROKE);
+                fill(b, &r, PAL_FIELD);
+                let editing = st.hex_edit.is_some();
+                frame(b, &r, if editing { ACCENT } else { PAL_STROKE });
+                let t = match &st.hex_edit {
+                    Some(e) => format!("#{e}|"),
+                    None => format!("#{}", hex_of(st.color)),
+                };
+                let tr = RECT { left: r.left + (10.0 * st.scale) as i32, ..r };
+                pal_text(b, st, tr, &t, PAL_TEXT, 13.0, DT_LEFT);
+            }
+            PalHit::Pipette => {
+                fill(b, &r, PAL_FIELD);
+                frame(b, &r, PAL_STROKE);
+                // Pictogramme pipette (police d'icônes de Windows).
+                let font = make_font((16.0 * st.scale) as i32, FW_NORMAL as i32, "Segoe MDL2 Assets");
                 let of = SelectObject(b, font);
                 SetBkMode(b, TRANSPARENT as _);
-                SetTextColor(b, 0x00EAEEF1);
-                let mut t = wide(&crate::i18n::tr("Autre couleur…"));
+                SetTextColor(b, PAL_TEXT);
+                let mut w = wide("\u{EF3C}");
                 let mut rr = r;
-                DrawTextW(b, t.as_mut_ptr(), -1, &mut rr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                DrawTextW(b, w.as_mut_ptr(), -1, &mut rr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 SelectObject(b, of);
                 DeleteObject(font);
             }
@@ -104,40 +304,160 @@ unsafe fn draw_palette(st: &State, b: HDC) {
     }
 }
 
+/// Zone à repeindre quand la palette change (palette + barre, pour la pastille du bouton).
+unsafe fn redraw_palette(hwnd: HWND) {
+    let r = with(|st| {
+        let a = palette_layout(st).map(|(a, _)| a).unwrap_or(RECT { left: 0, top: 0, right: 0, bottom: 0 });
+        let bar = toolbar_layout(st).map(|l| l.bar).unwrap_or(a);
+        union(grow(&a, 4), grow(&bar, 4))
+    });
+    match r {
+        Some(r) => {
+            InvalidateRect(hwnd, &r, 0);
+        }
+        None => redraw(hwnd),
+    }
+}
+
+/// Ouvre ou ferme la palette ; à la fermeture, une couleur personnalisée rejoint les récentes.
+fn set_palette(st: &mut State, open: bool) {
+    if open && !st.palette_open {
+        st.hsv = colorref_to_hsv(st.color);
+    }
+    if !open && st.palette_open && st.custom_used {
+        push_recent(st.color);
+    }
+    if !open {
+        st.hex_edit = None;
+        st.pal_drag = 0;
+        st.custom_used = false;
+    }
+    st.palette_open = open;
+}
+
+/// Glisser dans le carré teinte/saturation ou la barre de teinte.
+unsafe fn palette_drag(hwnd: HWND, p: (i32, i32)) {
+    with(|st| {
+        let Some((_, items)) = palette_layout(st) else { return };
+        let want = match st.pal_drag {
+            1 => PalHit::Sv,
+            2 => PalHit::Hue,
+            _ => return,
+        };
+        let Some((_, r)) = items.into_iter().find(|(h, _)| *h == want) else { return };
+        let fx = ((p.0 - r.left) as f32 / (r.right - r.left - 1).max(1) as f32).clamp(0.0, 1.0);
+        let fy = ((p.1 - r.top) as f32 / (r.bottom - r.top - 1).max(1) as f32).clamp(0.0, 1.0);
+        if want == PalHit::Sv {
+            st.hsv.1 = fx;
+            st.hsv.2 = 1.0 - fy;
+        } else {
+            st.hsv.0 = fx * 360.0;
+            if st.hsv.1 < 0.05 && st.hsv.2 < 0.05 {
+                // Noir : choisir une teinte doit montrer une couleur.
+                st.hsv = (st.hsv.0, 1.0, 1.0);
+            }
+        }
+        let (r, g, b) = hsv_to_rgb(st.hsv.0, st.hsv.1, st.hsv.2);
+        st.color = rgb(r as u32, g as u32, b as u32);
+        st.custom_used = true;
+        st.hex_edit = None;
+    });
+    redraw_palette(hwnd);
+}
+
 /// Clic dans la palette : renvoie true s'il a été traité.
 unsafe fn palette_click(hwnd: HWND, p: (i32, i32)) -> bool {
     let Some((area, items)) = with(|st| palette_layout(st)).flatten() else { return false };
     if !inside(&area, p) {
         // Clic ailleurs : on referme la palette sans dessiner.
-        with(|st| st.palette_open = false);
+        with(|st| set_palette(st, false));
         redraw(hwnd);
         return true;
     }
+    let mut close = false;
     for (hit, r) in items {
-        if inside(&r, p) {
-            match hit {
-                PalHit::Swatch(c) => {
-                    with(|st| st.color = c);
-                }
-                PalHit::Custom => {
-                    use windows_sys::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
-                    static mut CUSTOM: [u32; 16] = [0x00FFFFFF; 16];
-                    let mut cc: CHOOSECOLORW = std::mem::zeroed();
-                    cc.lStructSize = std::mem::size_of::<CHOOSECOLORW>() as u32;
-                    cc.hwndOwner = hwnd;
-                    cc.rgbResult = with(|st| st.color).unwrap_or(0);
-                    cc.lpCustColors = std::ptr::addr_of_mut!(CUSTOM) as *mut u32;
-                    cc.Flags = CC_FULLOPEN | CC_RGBINIT;
-                    if ChooseColorW(&mut cc) != 0 {
-                        with(|st| st.color = cc.rgbResult);
-                    }
+        if !inside(&r, p) {
+            continue;
+        }
+        match hit {
+            PalHit::Swatch(c) | PalHit::Recent(Some(c)) => {
+                with(|st| {
+                    st.color = c;
+                    st.custom_used = false;
+                });
+                close = true;
+            }
+            PalHit::Recent(None) => {}
+            PalHit::Sv | PalHit::Hue => {
+                with(|st| st.pal_drag = if hit == PalHit::Sv { 1 } else { 2 });
+                SetCapture(hwnd);
+                palette_drag(hwnd, p);
+                return true;
+            }
+            PalHit::Hex => {
+                with(|st| st.hex_edit = Some(String::new()));
+            }
+            PalHit::Pipette => {
+                with(|st| {
+                    set_palette(st, false);
+                    st.eyedrop = true;
+                });
+                redraw(hwnd);
+                return true;
+            }
+        }
+        break;
+    }
+    if close {
+        with(|st| set_palette(st, false));
+        redraw(hwnd);
+    } else {
+        redraw_palette(hwnd);
+    }
+    true
+}
+
+/// Saisie dans le champ hexadécimal : renvoie true si la touche a été prise.
+unsafe fn palette_key(hwnd: HWND, key: u16) -> bool {
+    if !with(|st| st.hex_edit.is_some()).unwrap_or(false) {
+        return false;
+    }
+    let ch = match key {
+        0x30..=0x39 => Some((b'0' + (key - 0x30) as u8) as char),
+        0x41..=0x46 => Some((b'A' + (key - 0x41) as u8) as char),
+        k if (VK_NUMPAD0..=VK_NUMPAD9).contains(&k) => Some((b'0' + (k - VK_NUMPAD0) as u8) as char),
+        _ => None,
+    };
+    with(|st| {
+        let Some(e) = st.hex_edit.as_mut() else { return };
+        if let Some(c) = ch {
+            if e.len() < 6 {
+                e.push(c);
+            }
+        } else if key == VK_BACK {
+            e.pop();
+        } else if key == VK_RETURN {
+            if let Some(c) = parse_hex(e) {
+                st.color = c;
+                st.hsv = colorref_to_hsv(c);
+                st.custom_used = true;
+            }
+            st.hex_edit = None;
+        } else if key == VK_ESCAPE {
+            st.hex_edit = None;
+        }
+        // Six chiffres saisis : appliqués tout de suite.
+        if let Some(e) = &st.hex_edit {
+            if e.len() == 6 {
+                if let Some(c) = parse_hex(e) {
+                    st.color = c;
+                    st.hsv = colorref_to_hsv(c);
+                    st.custom_used = true;
                 }
             }
-            with(|st| st.palette_open = false);
-            break;
         }
-    }
-    redraw(hwnd);
+    });
+    redraw_palette(hwnd);
     true
 }
 
@@ -232,6 +552,11 @@ struct State {
     tool: Tool,
     color: u32,        // couleur de dessin (COLORREF)
     palette_open: bool, // palette ouverte sous la barre
+    hsv: (f32, f32, f32), // couleur en teinte / saturation / valeur, pour le sélecteur
+    hex_edit: Option<String>, // saisie en cours dans le champ hexadécimal
+    pal_drag: u8,         // 1 : carré saturation/valeur, 2 : barre de teinte
+    custom_used: bool,    // couleur choisie hors pastilles pendant que la palette est ouverte
+    eyedrop: bool,        // pipette : le prochain clic prend la couleur sous le curseur
     size: i32,
     scale: f32,
     hover: Option<Btn>,
@@ -279,16 +604,19 @@ pub fn select_region(img: &Image, annotate: bool) -> Option<Image> {
 
 /// Visionneuse et retouche : affiche `orig` sur le moniteur `mon` (coordonnées écran)
 /// avec les outils de dessin ; renvoie l'image modifiée (pleine résolution) si on valide.
-pub fn view_and_edit(orig: Image, mon: RECT) -> Option<Image> {
+/// Retouche d'une image affichée dans `mon` (zone de la fenêtre de l'app, en pixels écran),
+/// sur le fond `bg` (B, G, R) : on reste visuellement dans l'app.
+pub fn view_and_edit(orig: Image, mon: RECT, bg: [u8; 3], scale: f32) -> Option<Image> {
     let (mw, mh) = (mon.right - mon.left, mon.bottom - mon.top);
-    let margin = 80;
-    let k = ((mw - 2 * margin) as f32 / orig.w as f32).min((mh - 2 * margin - 60) as f32 / orig.h as f32).min(1.0);
+    let margin = (24.0 * scale) as i32;
+    let bar = (64.0 * scale) as i32; // place pour la barre d'outils sous l'image
+    let k = ((mw - 2 * margin) as f32 / orig.w as f32).min((mh - 2 * margin - bar) as f32 / orig.h as f32).min(1.0);
     let (dw, dh) = (((orig.w as f32 * k) as i32).max(1), ((orig.h as f32 * k) as i32).max(1));
-    let at = ((mw - dw) / 2, (mh - 60 - dh) / 2);
-    // Fond graphite + image (réduite avec lissage si elle ne tient pas).
+    let at = ((mw - dw) / 2, margin + (mh - 2 * margin - bar - dh) / 2);
+    // Fond de l'app + image (réduite avec lissage si elle ne tient pas).
     let mut px = vec![0u8; (mw * mh * 4) as usize];
     for p in px.chunks_exact_mut(4) {
-        p.copy_from_slice(&[0x09, 0x0B, 0x0D, 255]);
+        p.copy_from_slice(&[bg[0], bg[1], bg[2], 255]);
     }
     unsafe {
         let canvas = Surface::new(mw, mh, Some(&px));
@@ -332,7 +660,8 @@ fn select(img: &Image, annotate: bool, rect_only: bool, view: Option<View>) -> (
         };
         RegisterClassExW(&wc); // échoue sans conséquence si déjà enregistrée
 
-        let dim = darken(&img.px);
+        // Visionneuse : pas d'assombrissement, le fond reste celui de l'app.
+        let dim = if view.is_some() { img.px.clone() } else { darken(&img.px) };
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         let state = State {
@@ -347,6 +676,11 @@ fn select(img: &Image, annotate: bool, rect_only: bool, view: Option<View>) -> (
             tool: Tool::Rect,
             color: SWATCHES[0],
             palette_open: false,
+            hsv: (0.0, 0.0, 0.0),
+            hex_edit: None,
+            pal_drag: 0,
+            custom_used: false,
+            eyedrop: false,
             size: 3,
             scale: 1.0,
             hover: None,
@@ -398,11 +732,19 @@ fn select(img: &Image, annotate: bool, rect_only: bool, view: Option<View>) -> (
             let off: i32 = 0;
             windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, 13, &off as *const i32 as _, 4);
             force_foreground(hwnd);
+            // Filet de sécurité : Échap ferme toujours, même si un autre programme a gardé la souris ou le clavier.
+            let esc_timer = SetTimer(null_mut(), 0, 120, None);
             let mut msg: MSG = std::mem::zeroed();
             while !with(|st| st.done).unwrap_or(true) {
                 if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
                     PostQuitMessage(msg.wParam as i32); // rendu à la boucle principale
                     break;
+                }
+                if msg.message == WM_TIMER && msg.hwnd.is_null() && msg.wParam == esc_timer {
+                    if GetForegroundWindow() != hwnd && GetAsyncKeyState(VK_ESCAPE as i32) as u16 & 0x8000 != 0 {
+                        finish(None);
+                    }
+                    continue;
                 }
                 // Entrée / Échap dans la zone de texte : valider / annuler le texte.
                 if msg.message == WM_KEYDOWN {
@@ -420,6 +762,7 @@ fn select(img: &Image, annotate: bool, rect_only: bool, view: Option<View>) -> (
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            KillTimer(null_mut(), esc_timer);
             end_text(hwnd, false);
             DestroyWindow(hwnd);
         }
@@ -512,6 +855,17 @@ fn moving_bounds(st: &State) -> RECT {
         r = union(r, RECT { left: b.left, top: b.top, right: b.right.max(b.left + (420.0 * s) as i32), bottom: b.bottom + (40.0 * s) as i32 });
     }
     RECT { left: r.left.max(0), top: r.top.max(0), right: r.right.min(st.w), bottom: r.bottom.min(st.h) }
+}
+
+/// Sortie de secours : ferme la sélection en cours sans rien capturer (raccourci pressé une 2e fois…).
+pub fn cancel() -> bool {
+    with(|st| {
+        let was = !st.done;
+        st.done = true;
+        st.result = None;
+        was
+    })
+    .unwrap_or(false)
 }
 
 fn finish(result: Option<Image>) {
@@ -671,7 +1025,10 @@ unsafe fn press(hwnd: HWND, b: Btn) {
             });
         }
         Btn::Color => {
-            with(|st| st.palette_open = !st.palette_open);
+            with(|st| {
+                let open = !st.palette_open;
+                set_palette(st, open);
+            });
         }
         Btn::Undo => undo(hwnd),
         Btn::Cancel => finish(None),
@@ -754,7 +1111,7 @@ unsafe fn paint(hwnd: HWND) {
         };
 
         // Loupe (pendant la sélection) : zoom ×8 autour du curseur + couleur du pixel.
-        let loupe = matches!(st.mode, Mode::Select { .. }) || (st.studio && st.picking);
+        let loupe = matches!(st.mode, Mode::Select { .. }) || (st.studio && st.picking) || st.eyedrop;
         if loupe && !toolbar_layout(st).is_some_and(|l| toolbar::contains(&l, st.cur.0, st.cur.1)) {
             draw_loupe(st, b);
         }
@@ -788,6 +1145,9 @@ unsafe fn paint(hwnd: HWND) {
             toolbar::draw(b, &l, &look, st.scale);
         }
         draw_palette(st, b);
+        if st.eyedrop {
+            draw_hint(st, b, "Pipette : clique sur une couleur · Échap : annuler");
+        }
 
         RestoreDC(b, saved_clip);
         BitBlt(hdc, p.left, p.top, p.right - p.left, p.bottom - p.top, b, p.left, p.top, SRCCOPY);
@@ -873,6 +1233,22 @@ unsafe fn draw_loupe(st: &State, b: HDC) {
 }
 
 unsafe fn on_lbutton_down(hwnd: HWND, p: (i32, i32)) {
+    // Pipette : la couleur du pixel cliqué devient la couleur de dessin.
+    if with(|st| st.eyedrop).unwrap_or(false) {
+        with(|st| {
+            st.eyedrop = false;
+            let full = &*st.full;
+            let (x, y) = (p.0.clamp(0, full.w - 1), p.1.clamp(0, full.h - 1));
+            let i = ((y * full.w + x) * 4) as usize;
+            if i + 2 < full.px.len() {
+                st.color = rgb(full.px[i + 2] as u32, full.px[i + 1] as u32, full.px[i] as u32);
+                push_recent(st.color);
+            }
+            set_palette(st, true);
+        });
+        redraw(hwnd);
+        return;
+    }
     // Palette ouverte : elle prend le clic (même hors de la barre).
     if with(|st| st.palette_open).unwrap_or(false) && !with(|st| toolbar_layout(st).and_then(|l| toolbar::hit(&l, p.0, p.1)).is_some_and(|b| b == Btn::Color)).unwrap_or(false) {
         palette_click(hwnd, p);
@@ -923,6 +1299,9 @@ unsafe fn on_lbutton_down(hwnd: HWND, p: (i32, i32)) {
 
 unsafe fn on_lbutton_up(hwnd: HWND) {
     ReleaseCapture();
+    if with(|st| std::mem::take(&mut st.pal_drag) != 0).unwrap_or(false) {
+        return;
+    }
     // Studio : la zone tracée part tout de suite, dessins compris.
     let studio_pick = with(|st| st.studio && st.picking && matches!(st.mode, Mode::Edit(_))).unwrap_or(false);
     if studio_pick {
@@ -989,6 +1368,9 @@ unsafe fn on_lbutton_up(hwnd: HWND) {
 }
 
 unsafe fn on_key(hwnd: HWND, key: u16) {
+    if palette_key(hwnd, key) {
+        return;
+    }
     let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
     let selecting = with(|st| matches!(st.mode, Mode::Select { .. }) || (st.studio && st.picking)).unwrap_or(false);
     if key == b'S' as u16 && !ctrl && with(|st| st.studio).unwrap_or(false) {
@@ -1010,8 +1392,12 @@ unsafe fn on_key(hwnd: HWND, key: u16) {
         return;
     }
     match key {
+        VK_ESCAPE if with(|st| st.eyedrop).unwrap_or(false) => {
+            with(|st| st.eyedrop = false);
+            redraw(hwnd);
+        }
         VK_ESCAPE if with(|st| st.palette_open).unwrap_or(false) => {
-            with(|st| st.palette_open = false);
+            with(|st| set_palette(st, false));
             redraw(hwnd);
         }
         VK_ESCAPE => finish(None),
@@ -1049,6 +1435,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_MOUSEMOVE => {
             let p = point_from_lparam(lp);
+            if with(|st| st.pal_drag != 0).unwrap_or(false) {
+                palette_drag(hwnd, p);
+                return 0;
+            }
             with(|st| {
                 st.cur = (p.0.clamp(0, st.w - 1), p.1.clamp(0, st.h - 1));
                 st.hover = toolbar_layout(st).and_then(|l| toolbar::hit(&l, p.0, p.1));

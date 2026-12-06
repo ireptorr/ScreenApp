@@ -69,6 +69,8 @@ struct Last {
 }
 
 thread_local! {
+    /// Écran lu pendant qu'un menu était ouvert, utilisé par la capture qui suit.
+    static PRE_GRAB: std::cell::RefCell<Option<(capture::Image, Option<RECT>)>> = const { std::cell::RefCell::new(None) };
     static BUSY: Cell<bool> = const { Cell::new(false) };
     static LAST: RefCell<Option<Last>> = const { RefCell::new(None) };
     static CLICK_OPENS: RefCell<Option<String>> = const { RefCell::new(None) }; // clic sur la notif
@@ -410,13 +412,80 @@ unsafe fn notify_always(hwnd: HWND, title: &str, text: &str) {
     show_balloon(hwnd, title, text, NIIF_WARNING);
 }
 
+thread_local! {
+    /// Image de la prochaine notification (aperçu de la capture, miniature du fichier).
+    static NOTE_IMG: RefCell<Option<capture::Image>> = const { RefCell::new(None) };
+    /// Miniatures des envois en cours, pour la notification de fin.
+    static UPLOAD_THUMBS: RefCell<std::collections::HashMap<String, capture::Image>> = RefCell::new(std::collections::HashMap::new());
+}
+
+fn set_note_image(img: Option<capture::Image>) {
+    NOTE_IMG.with(|n| *n.borrow_mut() = img);
+}
+
+fn remember_upload_thumb(name: &str, img: Option<capture::Image>) {
+    if let Some(i) = img {
+        UPLOAD_THUMBS.with(|m| m.borrow_mut().insert(name.to_string(), i));
+    }
+}
+
+/// Icône carrée (fond transparent) contenant l'image réduite, pour la notification.
+unsafe fn icon_from_image(img: &capture::Image, size: i32) -> HICON {
+    use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, DIB_RGB_COLORS};
+    let k = (size as f32 / img.w as f32).min(size as f32 / img.h as f32);
+    let (dw, dh) = (((img.w as f32 * k) as i32).max(1), ((img.h as f32 * k) as i32).max(1));
+    let (ox, oy) = ((size - dw) / 2, (size - dh) / 2);
+    let screen = GetDC(null_mut());
+    let bi = capture::bitmap_info(size, -size);
+    let mut bits: *mut core::ffi::c_void = null_mut();
+    let color = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    ReleaseDC(null_mut(), screen);
+    if color.is_null() {
+        return null_mut();
+    }
+    let px = std::slice::from_raw_parts_mut(bits as *mut u8, (size * size * 4) as usize);
+    px.fill(0);
+    for y in 0..dh {
+        let sy = ((y as f32 / k) as i32).min(img.h - 1);
+        for x in 0..dw {
+            let sx = ((x as f32 / k) as i32).min(img.w - 1);
+            let si = ((sy * img.w + sx) * 4) as usize;
+            let di = (((y + oy) * size + x + ox) * 4) as usize;
+            px[di..di + 3].copy_from_slice(&img.px[si..si + 3]);
+            px[di + 3] = 255;
+        }
+    }
+    let mask = CreateBitmap(size, size, 1, 1, null());
+    let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+    let icon = CreateIconIndirect(&info);
+    DeleteObject(color);
+    DeleteObject(mask);
+    icon
+}
+
 unsafe fn show_balloon(hwnd: HWND, title: &str, text: &str, icon: u32) {
     let mut nid = tray_data(hwnd);
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = icon | NIIF_NOSOUND;
+    // Aperçu de la capture si on en a un, sinon le logo de l'app (jamais l'icône « info » de Windows).
+    let mut made: HICON = null_mut();
+    if icon == NIIF_INFO {
+        let size = GetSystemMetrics(SM_CXICON) * 2;
+        made = match NOTE_IMG.with(|n| n.borrow_mut().take()) {
+            Some(img) => icon_from_image(&img, size),
+            None => LoadImageW(GetModuleHandleW(null()), 1 as _, IMAGE_ICON, size, size, 0) as HICON,
+        };
+        if !made.is_null() {
+            nid.hBalloonIcon = made;
+            nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND;
+        }
+    }
     copy_wide(&mut nid.szInfoTitle, &i18n::tr(title));
     copy_wide(&mut nid.szInfo, &i18n::tr(text));
     Shell_NotifyIconW(NIM_MODIFY, &nid);
+    if !made.is_null() {
+        DestroyIcon(made);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -426,6 +495,14 @@ pub enum Mode {
     Window,
 }
 
+/// Vrai si ce fil est dans la boucle d'un menu (ou d'un déplacement de fenêtre), qui garde la souris.
+unsafe fn in_menu_mode() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    let mut gi: GUITHREADINFO = std::mem::zeroed();
+    gi.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    GetGUIThreadInfo(GetCurrentThreadId(), &mut gi) != 0 && gi.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_INMOVESIZE | GUI_SYSTEMMENUMODE) != 0
+}
+
 unsafe fn do_capture(hwnd: HWND, mode: Mode) {
     let region = mode == Mode::Region;
     if BUSY.with(|b| b.replace(true)) {
@@ -433,14 +510,22 @@ unsafe fn do_capture(hwnd: HWND, mode: Mode) {
     }
     let c = cfg();
     // Fenêtre active : mémorisée avant que quoi que ce soit ne change le focus.
-    let window_rect = if mode == Mode::Window { foreground_rect() } else { None };
+    let pre = PRE_GRAB.with(|g| g.borrow_mut().take());
+    let window_rect = match (&pre, mode) {
+        (Some((_, r)), Mode::Window) => *r,
+        (None, Mode::Window) => foreground_rect(),
+        _ => None,
+    };
     log::line(match mode {
         Mode::Region => "Capture zone demandée",
         Mode::Full => "Capture écran entier demandée",
         Mode::Window => "Capture fenêtre active demandée",
     });
     let t0 = std::time::Instant::now();
-    let grabbed = capture::grab_virtual_screen(c.cursor, c.hide_icons);
+    let grabbed = match pre {
+        Some((img, _)) => Some(img),
+        None => capture::grab_virtual_screen(c.cursor, c.hide_icons),
+    };
     log::line(&format!(
         "Écran lu en {} ms : {}",
         t0.elapsed().as_millis(),
@@ -482,7 +567,11 @@ unsafe fn do_capture(hwnd: HWND, mode: Mode) {
                     Some(_) => format!("{} enregistrée.\nCliquer pour l'ouvrir.", d.name),
                     None => "Prête à coller avec Ctrl+V.".to_string(),
                 };
-                notify(hwnd, "Capture copiée", &text, opens);
+                // Envoi automatique : une seule notification, celle du lien.
+                if !(c.auto_upload && c.image_dest != Dest::None) {
+                    set_note_image(Some(img.clone()));
+                    notify(hwnd, "Capture copiée", &text, opens);
+                }
             }
             let kind = match mode {
                 Mode::Region => "Zone",
@@ -492,6 +581,7 @@ unsafe fn do_capture(hwnd: HWND, mode: Mode) {
             history::add(kind, &d.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), "", Some(&img));
             if let Some(png) = d.data {
                 if c.auto_upload && c.image_dest != Dest::None {
+                    remember_upload_thumb(&d.name, Some(img.clone()));
                     start_upload(hwnd, c.image_dest.clone(), Kind::Image, d.name.clone(), png.clone(), false);
                 }
                 LAST.with(|l| *l.borrow_mut() = Some(Last { name: d.name, png }));
@@ -548,7 +638,7 @@ unsafe fn gif_done(hwnd: HWND, r: Result<(Vec<u8>, f32), String>) {
     match r {
         Ok((data, secs)) => {
             let name = format!("{}.gif", output::file_name().replacen("Capture", "GIF", 1));
-            let dir = if c.save { std::path::PathBuf::from(&c.folder) } else { std::env::temp_dir().join("ScreenApp") };
+            let dir = if c.save { output::month_dir(std::path::Path::new(&c.folder)) } else { std::env::temp_dir().join("ScreenApp") };
             let _ = std::fs::create_dir_all(&dir);
             let path = dir.join(&name);
             if std::fs::write(&path, &data).is_err() {
@@ -707,7 +797,6 @@ unsafe fn send_last(hwnd: HWND) {
     let dest = dest_for(Kind::Image);
     match LAST.with(|l| l.borrow().as_ref().map(|l| (l.name.clone(), l.png.clone()))) {
         Some((name, data)) => {
-            notify(hwnd, &format!("Envoi vers {}…", dest.name()), &name, None);
             start_upload(hwnd, dest, Kind::Image, name, data, false);
         }
         None => notify_always(hwnd, "Aucune capture", "Fais d'abord une capture."),
@@ -764,7 +853,10 @@ unsafe fn upload_path(hwnd: HWND, dest: Dest, kind: Kind, path: &str) {
         Kind::Text => "Texte",
         Kind::File => "Fichier",
     };
-    history::add(label, path, "", history::shell_thumb(path).as_ref());
+    let thumb = history::shell_thumb(path);
+    history::add(label, path, "", thumb.as_ref());
+    let fname = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    remember_upload_thumb(&fname, thumb);
     let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let limit: u64 = match dest {
         Dest::Litterbox => 1000 << 20,
@@ -777,7 +869,6 @@ unsafe fn upload_path(hwnd: HWND, dest: Dest, kind: Kind, path: &str) {
         }
         Ok(_) => match std::fs::read(&path) {
             Ok(data) => {
-                notify(hwnd, &format!("Envoi vers {}…", dest.name()), &name, None);
                 start_upload(hwnd, dest, kind, name, data, false);
             }
             Err(_) => notify_always(hwnd, "Lecture impossible", &name),
@@ -790,7 +881,6 @@ unsafe fn send_text(hwnd: HWND) {
     let dest = dest_for(Kind::Text);
     match output::clipboard_text(hwnd).filter(|t| !t.trim().is_empty()) {
         Some(t) => {
-            notify(hwnd, &format!("Envoi vers {}…", dest.name()), "Texte du presse-papiers", None);
             start_upload(hwnd, dest, Kind::Text, "texte.txt".into(), t.into_bytes(), false);
         }
         None => notify_always(hwnd, "Rien à envoyer", "Le presse-papiers ne contient pas de texte."),
@@ -908,6 +998,32 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         hotkeys::WM_HOTKEY_HIT => {
             log::line(&format!("Raccourci {} reçu ({})", wp, if lp == 1 { "relâchement" } else { "appui" }));
+            // Raccourci pressé pendant une sélection : sortie de secours, on annule.
+            if BUSY.with(|b| b.get()) && wp != 3 {
+                if overlay::cancel() {
+                    log::line("Sélection annulée par le raccourci");
+                }
+                return 0;
+            }
+            // Un menu (liste d'hébergeurs, menu de l'icône…) est ouvert : il garde la souris et
+            // bloquerait la sélection. On photographie l'écran tel quel (menu compris), on ferme
+            // le menu, puis on reprend une fois sa boucle terminée.
+            if (wp == 1 || wp == 2 || wp == 4) && lp >= 2 && lp < 200 && in_menu_mode() {
+                // Le menu n'a pas encore fini de se fermer : on repasse un peu plus tard.
+                EndMenu();
+                PostMessageW(hwnd, msg, wp, lp + 1);
+                return 0;
+            }
+            if (wp == 1 || wp == 2 || wp == 4) && lp < 2 && in_menu_mode() {
+                log::line("Menu ouvert : écran lu puis menu fermé avant la sélection");
+                let c = cfg();
+                let fg = if wp == 4 { foreground_rect() } else { None };
+                PRE_GRAB.with(|g| *g.borrow_mut() = capture::grab_virtual_screen(c.cursor, c.hide_icons).map(|i| (i, fg)));
+                EndMenu();
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                PostMessageW(hwnd, msg, wp, 2);
+                return 0;
+            }
             match wp {
                 1 => do_capture(hwnd, Mode::Region),
                 2 => do_capture(hwnd, Mode::Full),
@@ -952,9 +1068,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         history::set_link(&done.name, link);
                     }
                     output::copy_text(hwnd, link);
+                    set_note_image(UPLOAD_THUMBS.with(|m| m.borrow_mut().remove(&done.name)));
                     notify(hwnd, "Lien copié", &format!("{link}\nCliquer pour l'ouvrir."), Some(link.clone()));
                 }
                 Err(e) => {
+                    UPLOAD_THUMBS.with(|m| m.borrow_mut().remove(&done.name));
                     log::line(&format!("Envoi échoué : {e}"));
                     notify_always(hwnd, "Échec de l'envoi", e);
                 }

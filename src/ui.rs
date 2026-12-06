@@ -243,7 +243,279 @@ enum Act {
     Quit,
     SetLang(u8),
     SetTheme(u8),
+    MenuPick(u8),
+    MenuClose,
+    ViewBack,
+    ViewZoom(u8), // 0 : -, 1 : +, 2 : ajuster, 3 : 100 %
+    ViewEdit,
+    ViewCopy,
+    ViewExternal,
+    ViewFolder,
+    LogBack,
+    LogCopy,
+    LogFolder,
+    LogClear,
 }
+
+fn log_path() -> std::path::PathBuf {
+    config::data_dir().join("screenapp.log")
+}
+
+fn read_log() -> Vec<String> {
+    std::fs::read_to_string(log_path()).unwrap_or_default().lines().map(|l| l.to_string()).collect()
+}
+
+/// Journal d'erreurs affiché dans l'app ; le fichier reste dans %APPDATA%\ScreenApp.
+unsafe fn draw_log(p: &mut Painter, r: R, lines: &[String], scroll: usize) {
+    p.button(R::new(r.x, 26.0, 104.0, 34.0), "Retour", Some(IC_BACK), false, Act::LogBack);
+    p.left("Journal d'erreurs", &p.f.title, R::new(r.x + 120.0, 20.0, r.w - 120.0, 32.0), P().text);
+    p.left(&log_path().to_string_lossy(), &p.f.small_line, R::new(r.x + 120.0, 52.0, r.w - 120.0, 18.0), P().muted);
+    let card = R::new(r.x, 84.0, r.w, WIN_H - 84.0 - 72.0);
+    p.fill(card, R_CARD, P().sidebar);
+    p.stroke(card, R_CARD, P().stroke, 1.0);
+    let inner = card.inset(16.0, 12.0);
+    if lines.is_empty() {
+        p.center("Rien à signaler : aucune erreur enregistrée.", &p.f.body, card, P().muted);
+    } else {
+        let end = lines.len().saturating_sub(scroll);
+        let start = end.saturating_sub(200);
+        let text: String = lines[start..end].join("\n");
+        if let Some(b) = p.brush(P().text) {
+            p.rt.PushAxisAlignedClip(&inner.d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+            p.rt.DrawText(&w(&text), &p.f.mono, &inner.d2d(), &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            p.rt.PopAxisAlignedClip();
+        }
+    }
+    let by = WIN_H - 56.0;
+    p.button(R::new(r.x, by, 112.0, 36.0), "Copier", Some(IC_COPY), true, Act::LogCopy);
+    p.button(R::new(r.x + 120.0, by, 170.0, 36.0), "Ouvrir le dossier", Some(IC_FOLDER), false, Act::LogFolder);
+    p.button(R::new(r.x + 298.0, by, 100.0, 36.0), "Effacer", None, false, Act::LogClear);
+    let info = if scroll > 0 { format!("{} lignes · molette pour remonter", lines.len()) } else { format!("{} lignes · les plus récentes en bas", lines.len()) };
+    p.text(&info, &p.f.small_line, R::new(r.x + 410.0, by, r.w - 410.0, 36.0), P().subtle, DWRITE_TEXT_ALIGNMENT_TRAILING);
+}
+
+/// Visionneuse intégrée : une image de l'historique affichée dans la fenêtre.
+struct Viewer {
+    entry: crate::history::Entry,
+    img: crate::capture::Image,
+    format: Format,
+    zoom: f32,        // 0 : ajusté à la zone, sinon facteur en pixels réels (1 = 100 %)
+    pan: (f32, f32),  // décalage du centre de l'image (DIP)
+    drag: Option<(f32, f32, f32, f32)>,
+    bmp: Option<ID2D1Bitmap>,
+    canvas: R,        // zone d'affichage au dernier dessin
+    k: f32,           // échelle DIP par pixel au dernier dessin
+    s: f32,           // pixels réels par DIP
+}
+
+const IC_BACK: &str = "\u{E72B}";
+const IC_EDIT: &str = "\u{E70F}";
+const IC_COPY: &str = "\u{E8C8}";
+const IC_OPEN: &str = "\u{E8A7}";
+const ZOOMS: [f32; 12] = [0.1, 0.25, 0.33, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0];
+
+impl Viewer {
+    fn fit(&self) -> f32 {
+        let c = self.canvas;
+        (c.w / self.img.w as f32).min(c.h / self.img.h as f32).min(1.0 / self.s)
+    }
+    fn scale(&self) -> f32 {
+        if self.zoom <= 0.0 { self.fit() } else { self.zoom / self.s }
+    }
+    /// Change le zoom (facteur réel) en gardant fixe le point (mx, my) de la fenêtre.
+    fn zoom_at(&mut self, z: f32, mx: f32, my: f32) {
+        let z = z.clamp(0.05, 16.0);
+        let k0 = self.scale();
+        let (ccx, ccy) = (self.canvas.x + self.canvas.w / 2.0, self.canvas.y + self.canvas.h / 2.0);
+        let (ix, iy) = ((mx - ccx - self.pan.0) / k0, (my - ccy - self.pan.1) / k0);
+        self.zoom = z;
+        let k1 = self.scale();
+        self.pan = (mx - ccx - ix * k1, my - ccy - iy * k1);
+    }
+    fn movable(&self) -> bool {
+        let k = self.scale();
+        self.img.w as f32 * k > self.canvas.w + 0.5 || self.img.h as f32 * k > self.canvas.h + 0.5
+    }
+}
+
+unsafe fn draw_viewer(p: &mut Painter, v: &mut Viewer, dpi: f32) {
+    v.s = dpi / 96.0;
+    let x0 = SIDE_W + 24.0;
+    let wdt = WIN_W - SIDE_W - 48.0;
+    // En-tête : retour, nom, zoom.
+    p.button(R::new(x0, 20.0, 104.0, 34.0), "Retour", Some(IC_BACK), false, Act::ViewBack);
+    let name = std::path::Path::new(&v.entry.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tx = x0 + 120.0;
+    let tw = wdt - 120.0 - 330.0;
+    p.left(&name, &p.f.body_bold, R::new(tx, 18.0, tw, 20.0), P().text);
+    p.left(&format!("{} × {} · {} · {}", v.img.w, v.img.h, v.format.ext().to_uppercase(), v.entry.when), &p.f.small_line, R::new(tx, 38.0, tw, 18.0), P().muted);
+    let zx = x0 + wdt - 324.0;
+    p.button(R::new(zx, 20.0, 34.0, 34.0), "\u{2212}", None, false, Act::ViewZoom(0));
+    v.canvas = R::new(x0, 70.0, wdt, WIN_H - 70.0 - 72.0);
+    let k = v.scale();
+    p.center(&format!("{:.0} %", k * v.s * 100.0), &p.f.body_bold, R::new(zx + 34.0, 20.0, 60.0, 34.0), P().text);
+    p.button(R::new(zx + 94.0, 20.0, 34.0, 34.0), "+", None, false, Act::ViewZoom(1));
+    p.chip(R::new(zx + 136.0, 20.0, 96.0, 34.0), "Ajuster", v.zoom <= 0.0, Act::ViewZoom(2));
+    p.chip(R::new(zx + 240.0, 20.0, 84.0, 34.0), "100 %", v.zoom == 1.0, Act::ViewZoom(3));
+
+    // Zone d'image.
+    let c = v.canvas;
+    p.fill(c, R_CARD, P().sidebar);
+    p.stroke(c, R_CARD, P().stroke, 1.0);
+    if v.bmp.is_none() {
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U { width: v.img.w as u32, height: v.img.h as u32 };
+        v.bmp = p.rt.CreateBitmap(size, Some(v.img.px.as_ptr() as _), v.img.w as u32 * 4, &props).ok();
+    }
+    let (dw, dh) = (v.img.w as f32 * k, v.img.h as f32 * k);
+    let (mx, my) = (((dw - c.w) / 2.0).max(0.0), ((dh - c.h) / 2.0).max(0.0));
+    v.pan = (v.pan.0.clamp(-mx, mx), v.pan.1.clamp(-my, my));
+    let d = R::new(c.x + (c.w - dw) / 2.0 + v.pan.0, c.y + (c.h - dh) / 2.0 + v.pan.1, dw, dh);
+    if let Some(bmp) = &v.bmp {
+        p.rt.PushAxisAlignedClip(&c.inset(1.0, 1.0).d2d(), D2D1_ANTIALIAS_MODE_ALIASED);
+        let mode = if k * v.s >= 2.0 { D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
+        p.rt.DrawBitmap(bmp, Some(&d.d2d()), 1.0, mode, None);
+        p.rt.PopAxisAlignedClip();
+    }
+    v.k = k;
+
+    // Actions.
+    let by = WIN_H - 56.0;
+    p.button(R::new(x0, by, 124.0, 36.0), "Modifier", Some(IC_EDIT), true, Act::ViewEdit);
+    p.button(R::new(x0 + 132.0, by, 112.0, 36.0), "Copier", Some(IC_COPY), false, Act::ViewCopy);
+    p.button(R::new(x0 + 252.0, by, 112.0, 36.0), "Dossier", Some(IC_FOLDER), false, Act::ViewFolder);
+    p.button(R::new(x0 + 372.0, by, 112.0, 36.0), "Windows", Some(IC_OPEN), false, Act::ViewExternal);
+    p.left("Molette : zoom · Glisser : déplacer · Échap : retour", &p.f.small, R::new(x0 + 500.0, by - 2.0, wdt - 500.0, 40.0), P().subtle);
+}
+
+/// Ouvre une entrée de l'historique dans la visionneuse intégrée (ou l'app de Windows si ce n'est pas une image).
+unsafe fn open_viewer(e: &crate::history::Entry) {
+    let path = std::path::Path::new(&e.path);
+    let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let format = match ext.as_str() {
+        "png" => Some(Format::Png),
+        "jpg" | "jpeg" => Some(Format::Jpg),
+        "bmp" => Some(Format::Bmp),
+        _ => None,
+    };
+    let img = if format.is_some() { crate::output::load_image(path) } else { None };
+    let (Some(format), Some(img)) = (format, img) else {
+        crate::open_url(&e.path);
+        return;
+    };
+    with(|u| {
+        u.menu = None;
+        u.viewer = Some(Viewer {
+            entry: e.clone(),
+            img,
+            format,
+            zoom: 0.0,
+            pan: (0.0, 0.0),
+            drag: None,
+            bmp: None,
+            canvas: R::new(0.0, 0.0, 1.0, 1.0),
+            k: 1.0,
+            s: u.dpi / 96.0,
+        })
+    });
+}
+
+/// Modifier : l'éditeur s'ouvre par-dessus la zone de contenu de la fenêtre, sur le fond de l'app.
+unsafe fn edit_in_viewer(hwnd: HWND, main: HWND) {
+    let Some(Some((img, entry, format, dpi))) = with(|u| u.viewer.as_ref().map(|v| (v.img.clone(), v.entry.clone(), v.format, u.dpi))) else { return };
+    let s = dpi / 96.0;
+    let mut tl = POINT { x: (SIDE_W * s) as i32, y: 0 };
+    ClientToScreen(hwnd, &mut tl);
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetClientRect(hwnd, &mut rc);
+    let area = RECT { left: tl.x, top: tl.y, right: tl.x + rc.right - (SIDE_W * s) as i32, bottom: tl.y + rc.bottom };
+    let bg = P().bg;
+    let bgr = [(bg.b * 255.0) as u8, (bg.g * 255.0) as u8, (bg.r * 255.0) as u8];
+    let Some(edited) = crate::overlay::view_and_edit(img, area, bgr, s) else {
+        SetForegroundWindow(hwnd);
+        redraw();
+        return;
+    };
+    let path = std::path::Path::new(&entry.path);
+    let q = config::get().jpeg_quality;
+    match crate::output::encode(&edited, format, q).map(|d| std::fs::write(path, d)) {
+        Some(Ok(())) => {
+            crate::output::copy_image(main, &edited);
+            if !entry.thumb.is_empty() {
+                crate::history::refresh_thumb(&entry.thumb, &edited);
+                with(|u| u.thumbs.remove(&entry.thumb));
+            }
+            with(|u| {
+                if let Some(v) = &mut u.viewer {
+                    v.img = edited;
+                    v.bmp = None;
+                }
+            });
+            crate::notify_always_info("Capture modifiée", "Enregistrée et copiée dans le presse-papiers.");
+        }
+        _ => crate::notify_always_info("Enregistrement impossible", &entry.path),
+    }
+    SetForegroundWindow(hwnd);
+    redraw();
+}
+
+/// Liste déroulante dessinée dans la fenêtre (à la place du menu de Windows).
+struct Menu {
+    kind: u8,
+    anchor: R,
+    items: Vec<(String, bool)>, // libellé, coché ; le dernier est « Importer… »
+}
+
+const MENU_ROW: f32 = 34.0;
+const IC_CHECK: &str = "\u{E73E}";
+const IC_IMPORT: &str = "\u{E8E5}";
+
+fn menu_rect(m: &Menu) -> R {
+    let wdt = 290.0f32.max(m.anchor.w);
+    let h = m.items.len() as f32 * MENU_ROW + 8.0 + 9.0;
+    let x = (m.anchor.x + m.anchor.w - wdt).max(SIDE_W + 8.0);
+    let below = m.anchor.y + m.anchor.h + 6.0;
+    let y = if below + h <= WIN_H - 8.0 { below } else { (m.anchor.y - 6.0 - h).max(8.0) };
+    R::new(x, y, wdt, h)
+}
+
+unsafe fn draw_menu(p: &mut Painter, m: &Menu) {
+    // Tout clic hors de la liste la referme.
+    p.hit(R::new(0.0, 0.0, WIN_W, WIN_H), Act::MenuClose);
+    let r = menu_rect(m);
+    p.fill(R::new(r.x, r.y + 4.0, r.w, r.h), R_CARD, D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.28 });
+    p.fill(r, R_CARD, P().card);
+    p.stroke(r, R_CARD, P().stroke, 1.0);
+    let mut y = r.y + 4.0;
+    let n = m.items.len();
+    for (i, (label, checked)) in m.items.iter().enumerate() {
+        if i + 1 == n {
+            p.separator(r.x + 8.0, y + 4.0, r.w - 16.0);
+            y += 9.0;
+        }
+        let row = R::new(r.x + 4.0, y, r.w - 8.0, MENU_ROW);
+        let a = Act::MenuPick(i as u8);
+        if p.hit(row, a) {
+            p.fill(row, R_CTRL, P().card_hover);
+        }
+        let ic = R::new(row.x + 6.0, row.y, 22.0, row.h);
+        if i + 1 == n {
+            p.center(IC_IMPORT, &p.f.icon, ic, P().muted);
+        } else if *checked {
+            p.center(IC_CHECK, &p.f.icon, ic, P().accent);
+        }
+        p.left(label, if *checked { &p.f.body_bold } else { &p.f.body }, R::new(row.x + 36.0, row.y, row.w - 44.0, row.h), P().text);
+        y += MENU_ROW;
+    }
+}
+
 
 #[derive(Clone, Copy)]
 struct R {
@@ -282,6 +554,7 @@ struct Fonts {
     icon: IDWriteTextFormat,
     icon_big: IDWriteTextFormat,
     brand: IDWriteTextFormat,
+    mono: IDWriteTextFormat,
 }
 
 struct Ui {
@@ -304,6 +577,9 @@ struct Ui {
     customs: Vec<String>,
     history: Vec<crate::history::Entry>,
     thumbs: std::collections::HashMap<String, Option<(u32, u32, Vec<u8>)>>,
+    menu: Option<Menu>,
+    viewer: Option<Viewer>,
+    log: Option<(Vec<String>, usize)>, // journal affiché : lignes, lignes masquées en bas
 }
 
 thread_local! {
@@ -411,6 +687,9 @@ pub fn open(main: HWND, page: Option<Page>) {
                 customs: Vec::new(),
                 history: Vec::new(),
                 thumbs: std::collections::HashMap::new(),
+                menu: None,
+                viewer: None,
+                log: None,
             })
         });
         let _ = welcome;
@@ -499,6 +778,14 @@ unsafe fn make_fonts(dw: &IDWriteFactory) -> Option<Fonts> {
         icon: mk(icon, DWRITE_FONT_WEIGHT_NORMAL, 16.0)?,
         icon_big: mk(icon, DWRITE_FONT_WEIGHT_NORMAL, 20.0)?,
         brand: mk(disp, DWRITE_FONT_WEIGHT_SEMI_BOLD, 17.0)?,
+        mono: {
+            // Journal : police à chasse fixe, lignes longues repliées, les plus récentes collées en bas.
+            let fam = PCWSTR(wide(if has("Cascadia Mono") { "Cascadia Mono" } else { "Consolas" }).leak().as_ptr());
+            let f = dw.CreateTextFormat(fam, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0, loc).ok()?;
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_FAR);
+            f
+        },
     })
 }
 
@@ -753,6 +1040,9 @@ unsafe fn ensure_target(u: &mut Ui) -> Option<ID2D1HwndRenderTarget> {
             presentOptions: D2D1_PRESENT_OPTIONS_NONE,
         };
         u.rt = u.factory.CreateHwndRenderTarget(&props, &hprops).ok();
+        if let Some(v) = &mut u.viewer {
+            v.bmp = None; // lié à l'ancienne cible
+        }
         if let Some(rt) = &u.rt {
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
         }
@@ -780,6 +1070,12 @@ unsafe fn render(u: &mut Ui) {
                 u.customs = customs.iter().map(|c| c.name.clone()).collect();
                 u.edit_rect = draw_upload(&mut p, content, &c, &u.tests, &customs)
             }
+            Page::History if u.viewer.is_some() => {
+                let dpi = u.dpi;
+                if let Some(v) = &mut u.viewer {
+                    draw_viewer(&mut p, v, dpi);
+                }
+            }
             Page::History => {
                 u.history = crate::history::load();
                 for e in &u.history {
@@ -789,7 +1085,16 @@ unsafe fn render(u: &mut Ui) {
                 }
                 draw_history(&mut p, content, &u.history, &u.thumbs)
             }
+            Page::About if u.log.is_some() => {
+                if let Some((lines, scroll)) = &u.log {
+                    draw_log(&mut p, content, lines, *scroll);
+                }
+            }
             Page::About => draw_about(&mut p, content),
+        }
+        if let Some(m) = &u.menu {
+            draw_menu(&mut p, m);
+            u.edit_rect = None; // le champ natif passerait par-dessus la liste
         }
     }
     if rt.EndDraw(None, None).is_err() {
@@ -998,7 +1303,7 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
     y += row_h;
 
     let r2 = row(y);
-    p.left("Dossier", &p.f.body_bold, R::new(r2.x, r2.y + 8.0, r2.w - 140.0, 20.0), if c.save { P().text } else { P().muted });
+    p.left("Dossier (un sous-dossier par mois)", &p.f.body_bold, R::new(r2.x, r2.y + 8.0, r2.w - 140.0, 20.0), if c.save { P().text } else { P().muted });
     p.left(&c.folder, &p.f.small_line, R::new(r2.x, r2.y + 28.0, r2.w - 140.0, 20.0), P().muted);
     if c.save {
         p.button(R::new(r2.x + r2.w - 112.0, r2.y + 14.0, 112.0, 32.0), "Changer…", Some(IC_FOLDER), false, Act::ChangeFolder);
@@ -1434,6 +1739,14 @@ pub fn refresh() {
     unsafe { redraw() };
 }
 
+/// Échap : referme ce qui est ouvert par-dessus la page (liste, visionneuse, journal).
+unsafe fn on_escape() {
+    let closed = with(|u| u.menu.take().is_some() || u.viewer.take().is_some() || u.log.take().is_some()).unwrap_or(false);
+    if closed {
+        redraw();
+    }
+}
+
 unsafe fn act(a: Act) {
     let Some((hwnd, main)) = with(|u| (u.hwnd, u.main)) else { return };
     // Tout clic ailleurs annule un enregistrement de touche en cours.
@@ -1444,7 +1757,55 @@ unsafe fn act(a: Act) {
     }
     match a {
         Act::Nav(p) => {
-            with(|u| u.page = p);
+            with(|u| {
+                u.page = p;
+                u.viewer = None;
+                u.log = None;
+            });
+        }
+        Act::ViewBack => {
+            with(|u| u.viewer = None);
+        }
+        Act::ViewZoom(z) => {
+            with(|u| {
+                if let Some(v) = &mut u.viewer {
+                    let cur = v.scale() * v.s;
+                    let (cx, cy) = (v.canvas.x + v.canvas.w / 2.0, v.canvas.y + v.canvas.h / 2.0);
+                    match z {
+                        0 => {
+                            let t = ZOOMS.iter().rev().find(|f| **f < cur - 0.001).copied().unwrap_or(ZOOMS[0]);
+                            v.zoom_at(t, cx, cy);
+                        }
+                        1 => {
+                            let t = ZOOMS.iter().find(|f| **f > cur + 0.001).copied().unwrap_or(ZOOMS[ZOOMS.len() - 1]);
+                            v.zoom_at(t, cx, cy);
+                        }
+                        2 => {
+                            v.zoom = 0.0;
+                            v.pan = (0.0, 0.0);
+                        }
+                        _ => v.zoom_at(1.0, cx, cy),
+                    }
+                }
+            });
+        }
+        Act::ViewEdit => edit_in_viewer(hwnd, main),
+        Act::ViewCopy => {
+            if let Some(Some(img)) = with(|u| u.viewer.as_ref().map(|v| v.img.clone())) {
+                crate::output::copy_image(main, &img);
+                crate::notify_always_info("Image copiée", "Colle-la où tu veux avec Ctrl+V.");
+            }
+        }
+        Act::ViewExternal => {
+            if let Some(Some(p)) = with(|u| u.viewer.as_ref().map(|v| v.entry.path.clone())) {
+                crate::open_url(&p);
+            }
+        }
+        Act::ViewFolder => {
+            if let Some(Some(p)) = with(|u| u.viewer.as_ref().map(|v| v.entry.path.clone())) {
+                let arg = wide(&format!("/select,\"{}\"", p));
+                windows_sys::Win32::UI::Shell::ShellExecuteW(null_mut(), wide("open").as_ptr(), wide("explorer.exe").as_ptr(), arg.as_ptr(), null(), SW_SHOWNORMAL);
+            }
         }
         Act::TourNext | Act::TourPrev => {
             let cur = with(|u| u.page).unwrap_or(Page::Home);
@@ -1473,7 +1834,7 @@ unsafe fn act(a: Act) {
         }
         Act::HistOpen(i) => {
             if let Some(e) = with(|u| u.history.get(i).cloned()).flatten() {
-                open_in_viewer(hwnd, main, &e);
+                open_viewer(&e);
             }
         }
         Act::HistFolder(i) => {
@@ -1523,6 +1884,10 @@ unsafe fn act(a: Act) {
         }
         Act::ImgurHelp => crate::open_url("https://imgur.com/signin?redirect=https%3A%2F%2Fapi.imgur.com%2Foauth2%2Faddclient"),
         Act::PickDest(i) => pick_dest(hwnd, i),
+        Act::MenuPick(n) => menu_pick(hwnd, n as usize),
+        Act::MenuClose => {
+            with(|u| u.menu = None);
+        }
         Act::Test(i) => crate::test_upload(kind_of(i)),
         Act::ToggleAutoUpload => config::update(|c| c.auto_upload = !c.auto_upload),
         Act::ImportSxcu => {
@@ -1555,11 +1920,23 @@ unsafe fn act(a: Act) {
         Act::CheckUpdate => crate::check_update(),
         Act::InstallUpdate => crate::install_update(),
         Act::OpenLog => {
-            let p = config::data_dir().join("screenapp.log");
-            if !p.exists() {
-                crate::log::line("Journal créé.");
-            }
-            crate::open_url(&p.to_string_lossy());
+            with(|u| u.log = Some((read_log(), 0)));
+        }
+        Act::LogBack => {
+            with(|u| u.log = None);
+        }
+        Act::LogCopy => {
+            let text = std::fs::read_to_string(log_path()).unwrap_or_default();
+            crate::output::copy_text(main, &text);
+            crate::notify_always_info("Journal copié", "Colle-le dans un message pour signaler le problème.");
+        }
+        Act::LogFolder => {
+            let arg = wide(&format!("/select,\"{}\"", log_path().to_string_lossy()));
+            windows_sys::Win32::UI::Shell::ShellExecuteW(null_mut(), wide("open").as_ptr(), wide("explorer.exe").as_ptr(), arg.as_ptr(), null(), SW_SHOWNORMAL);
+        }
+        Act::LogClear => {
+            let _ = std::fs::remove_file(log_path());
+            with(|u| u.log = Some((Vec::new(), 0)));
         }
         Act::SetLang(i) => {
             let v = ["auto", "fr", "en"][i as usize % 3];
@@ -1573,44 +1950,6 @@ unsafe fn act(a: Act) {
             PostMessageW(main, WM_COMMAND, crate::CMD_QUIT, 0);
         }
     }
-    redraw();
-}
-
-/// Visionneuse intégrée : affiche la capture, permet de la retoucher, enregistre par-dessus.
-/// Les GIF animés et les fichiers illisibles s'ouvrent avec l'application de Windows.
-unsafe fn open_in_viewer(hwnd: HWND, main: HWND, e: &crate::history::Entry) {
-    let path = std::path::Path::new(&e.path);
-    let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let format = match ext.as_str() {
-        "png" => Some(Format::Png),
-        "jpg" | "jpeg" => Some(Format::Jpg),
-        "bmp" => Some(Format::Bmp),
-        _ => None,
-    };
-    let img = if format.is_some() { crate::output::load_image(path) } else { None };
-    let (Some(format), Some(img)) = (format, img) else {
-        crate::open_url(&e.path);
-        return;
-    };
-    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-    let mut mi: MONITORINFO = std::mem::zeroed();
-    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
-    if let Some(edited) = crate::overlay::view_and_edit(img, mi.rcMonitor) {
-        let q = config::get().jpeg_quality;
-        match crate::output::encode(&edited, format, q).map(|d| std::fs::write(path, d)) {
-            Some(Ok(())) => {
-                crate::output::copy_image(main, &edited);
-                if !e.thumb.is_empty() {
-                    crate::history::refresh_thumb(&e.thumb, &edited);
-                    with(|u| u.thumbs.remove(&e.thumb));
-                }
-                crate::notify_always_info("Capture modifiée", "Enregistrée et copiée dans le presse-papiers.");
-            }
-            _ => crate::notify_always_info("Enregistrement impossible", &e.path),
-        }
-    }
-    SetForegroundWindow(hwnd);
     redraw();
 }
 
@@ -1637,30 +1976,44 @@ unsafe fn pick_dest(hwnd: HWND, i: u8) {
             options.push(Dest::Custom(cu.name));
         }
     }
-    let menu = CreatePopupMenu();
-    for (n, d) in options.iter().enumerate() {
-        let label = match d {
-            Dest::None => "Aucun (pas d'envoi)".to_string(),
-            Dest::Litterbox => "Litterbox (supprimé après 72 h)".to_string(),
-            Dest::Imgur => "Imgur (Client ID requis)".to_string(),
-            Dest::Custom(name) => format!("{name} (personnalisé)"),
-            other => other.name(),
-        };
-        let flags = MF_STRING | if *d == cur { MF_CHECKED } else { 0 };
-        AppendMenuW(menu, flags, n + 1, wide(&label).as_ptr());
-    }
-    AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    AppendMenuW(menu, MF_STRING, 1000, wide("Importer un hébergeur (.sxcu)…").as_ptr());
-    let mut pt = POINT { x: 0, y: 0 };
-    GetCursorPos(&mut pt);
-    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd, null()) as usize;
-    DestroyMenu(menu);
-    if cmd == 1000 {
+    let mut items: Vec<(String, bool)> = options
+        .iter()
+        .map(|d| {
+            let label = match d {
+                Dest::None => "Aucun (pas d'envoi)".to_string(),
+                Dest::Litterbox => "Litterbox (supprimé après 72 h)".to_string(),
+                Dest::Imgur => "Imgur (Client ID requis)".to_string(),
+                Dest::Custom(name) => format!("{name} (personnalisé)"),
+                other => other.name(),
+            };
+            (label, *d == cur)
+        })
+        .collect();
+    items.push(("Importer un hébergeur (.sxcu)…".to_string(), false));
+    let _ = hwnd;
+    with(|u| {
+        let anchor = u.hits.iter().find(|(_, a)| *a == Act::PickDest(i)).map(|(r, _)| *r).unwrap_or(R::new(WIN_W - 300.0, 100.0, 186.0, 34.0));
+        u.menu = Some(Menu { kind: i, anchor, items });
+    });
+}
+
+/// Choix fait dans la liste déroulante des hébergeurs.
+unsafe fn menu_pick(hwnd: HWND, n: usize) {
+    let Some(Some((i, count))) = with(|u| u.menu.take().map(|m| (m.kind, m.items.len()))) else { return };
+    if n + 1 == count {
         if let Some(path) = crate::pick_sxcu(hwnd) {
             import_path(&path);
         }
-    } else if cmd >= 1 && cmd <= options.len() {
-        let d = options[cmd - 1].clone();
+        return;
+    }
+    let kind = kind_of(i);
+    let mut options = Dest::builtins(kind);
+    for cu in crate::upload::customs() {
+        if cu.kinds.contains(&kind) {
+            options.push(Dest::Custom(cu.name));
+        }
+    }
+    if let Some(d) = options.get(n).cloned() {
         config::update(|c| match kind {
             Kind::Image => c.image_dest = d,
             Kind::File => c.file_dest = d,
@@ -1781,6 +2134,63 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             redraw();
             0
         }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp >> 16) & 0xFFFF) as u16 as i16 as f32;
+            let mut pt = POINT { x: (lp & 0xFFFF) as u16 as i16 as i32, y: ((lp >> 16) & 0xFFFF) as u16 as i16 as i32 };
+            ScreenToClient(hwnd, &mut pt);
+            let done = with(|u| {
+                let s = u.dpi / 96.0;
+                let (mx, my) = (pt.x as f32 / s, pt.y as f32 / s);
+                if let Some((lines, scroll)) = &mut u.log {
+                    let step = (delta / 120.0 * 3.0) as i64;
+                    *scroll = (*scroll as i64 + step).clamp(0, lines.len().saturating_sub(1) as i64) as usize;
+                    return true;
+                }
+                let Some(v) = &mut u.viewer else { return false };
+                if !v.canvas.contains(mx, my) {
+                    return false;
+                }
+                let cur = v.scale() * v.s;
+                v.zoom_at(cur * 1.2f32.powf(delta / 120.0), mx, my);
+                true
+            })
+            .unwrap_or(false);
+            if done {
+                redraw();
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let start = with(|u| {
+                let (x, y) = mouse_pos(lp, u.dpi);
+                if u.hits.iter().any(|(r, a)| *a != Act::MenuClose && r.contains(x, y)) || u.menu.is_some() {
+                    return false;
+                }
+                let Some(v) = &mut u.viewer else { return false };
+                if !v.canvas.contains(x, y) || !v.movable() {
+                    return false;
+                }
+                v.drag = Some((x, y, v.pan.0, v.pan.1));
+                true
+            })
+            .unwrap_or(false);
+            if start {
+                SetCapture(hwnd);
+            }
+            0
+        }
+        WM_MOUSEMOVE if with(|u| u.viewer.as_ref().is_some_and(|v| v.drag.is_some())).unwrap_or(false) => {
+            with(|u| {
+                let (x, y) = mouse_pos(lp, u.dpi);
+                if let Some(v) = &mut u.viewer {
+                    if let Some((x0, y0, px, py)) = v.drag {
+                        v.pan = (px + x - x0, py + y - y0);
+                    }
+                }
+            });
+            redraw();
+            0
+        }
         WM_MOUSEMOVE => {
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
@@ -1797,6 +2207,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             0
         }
+        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
+            on_escape();
+            0
+        }
         WM_MOUSELEAVE => {
             with(|u| u.hover = None);
             redraw();
@@ -1804,11 +2218,33 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_SETCURSOR => {
             if (lp & 0xFFFF) as u32 == HTCLIENT {
-                let hand = with(|u| u.hover.is_some()).unwrap_or(false);
+                let hand = with(|u| u.hover.is_some_and(|a| a != Act::MenuClose)).unwrap_or(false);
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                ScreenToClient(hwnd, &mut pt);
+                let grab = !hand
+                    && with(|u| {
+                        let s = u.dpi / 96.0;
+                        u.viewer.as_ref().is_some_and(|v| v.movable() && v.canvas.contains(pt.x as f32 / s, pt.y as f32 / s))
+                    })
+                    .unwrap_or(false);
+                if grab {
+                    SetCursor(LoadCursorW(null_mut(), IDC_SIZEALL));
+                    return 1;
+                }
                 SetCursor(LoadCursorW(null_mut(), if hand { IDC_HAND } else { IDC_ARROW }));
                 return 1;
             }
             DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_LBUTTONUP if with(|u| u.viewer.as_ref().is_some_and(|v| v.drag.is_some())).unwrap_or(false) => {
+            with(|u| {
+                if let Some(v) = &mut u.viewer {
+                    v.drag = None;
+                }
+            });
+            ReleaseCapture();
+            0
         }
         WM_LBUTTONUP => {
             let a = with(|u| {

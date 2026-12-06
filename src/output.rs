@@ -34,6 +34,13 @@ pub fn default_dir() -> PathBuf {
     base.join("Captures")
 }
 
+/// Sous-dossier du mois en cours (« 12-2026 ») dans le dossier des captures.
+pub fn month_dir(base: &std::path::Path) -> PathBuf {
+    let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut t) };
+    base.join(format!("{:02}-{:04}", t.wMonth, t.wYear))
+}
+
 pub fn file_name() -> String {
     let mut t: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
     unsafe { GetLocalTime(&mut t) };
@@ -180,7 +187,7 @@ pub fn deliver(owner: HWND, img: &Image, folder: Option<&str>, format: Format, q
     let mut save_error = false;
     if let (Some(dir), Some(bytes)) = (folder, data.as_ref()) {
         let stem = name.rsplit_once('.').map(|(a, _)| a).unwrap_or(&name);
-        let p = new_file_path(std::path::Path::new(dir), stem, format.ext());
+        let p = new_file_path(&month_dir(std::path::Path::new(dir)), stem, format.ext());
         if std::fs::write(&p, bytes).is_ok() {
             path = Some(p);
         } else {

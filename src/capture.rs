@@ -6,6 +6,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// Image en mémoire, pixels BGRA de haut en bas.
+#[derive(Clone)]
 pub struct Image {
     pub x: i32,
     pub y: i32,
