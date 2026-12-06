@@ -21,12 +21,16 @@
 
 ScreenApp est un outil de capture d'écran pour Windows qui ne se fait pas remarquer. Une touche, tu dessines sur l'écran, tu choisis la zone : la capture est copiée, enregistrée et, si tu veux, envoyée en ligne avec le lien dans ton presse-papiers. Toute l'app tient dans un seul exécutable de moins de 1 Mo, à 0 % de processeur au repos dans la zone de notification.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="https://github.com/ireptorr/ScreenApp/releases/latest/download/home-fr-light.png">
-    <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/home-fr-dark.png" alt="Accueil de ScreenApp" width="760">
-  </picture>
-</p>
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/home-fr.png" alt="Accueil" width="100%"></td>
+    <td width="50%"><img src="docs/screenshots/capture-fr.png" alt="Réglages de capture" width="100%"></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/upload-fr.png" alt="Envoi en ligne" width="100%"></td>
+    <td width="50%"><img src="docs/screenshots/viewer-fr.png" alt="Visionneuse intégrée" width="100%"></td>
+  </tr>
+</table>
 
 ## Fonctionnalités
 
@@ -114,41 +118,6 @@ ScreenApp est un outil de capture d'écran pour Windows qui ne se fait pas remar
 - Mises à jour en un clic depuis l'app.
 
 </details>
-
-## Captures d'écran
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="https://github.com/ireptorr/ScreenApp/releases/latest/download/capture-fr-light.png">
-    <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/capture-fr-dark.png" alt="Réglages de capture" width="760">
-  </picture>
-</p>
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="https://github.com/ireptorr/ScreenApp/releases/latest/download/shortcuts-fr-light.png">
-    <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/shortcuts-fr-dark.png" alt="Raccourcis clavier" width="760">
-  </picture>
-</p>
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="https://github.com/ireptorr/ScreenApp/releases/latest/download/upload-fr-light.png">
-    <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/upload-fr-dark.png" alt="Envoi en ligne" width="760">
-  </picture>
-</p>
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="https://github.com/ireptorr/ScreenApp/releases/latest/download/history-fr-light.png">
-    <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/history-fr-dark.png" alt="Historique" width="760">
-  </picture>
-</p>
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="https://github.com/ireptorr/ScreenApp/releases/latest/download/viewer-fr-light.png">
-    <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/viewer-fr-dark.png" alt="Visionneuse intégrée" width="760">
-  </picture>
-</p>
-
-<sub>Les captures suivent le thème de ton GitHub (sombre ou clair).</sub>
 
 ## Installation
 

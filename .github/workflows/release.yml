@@ -1,6 +1,6 @@
 # Publie une version automatiquement : quand la version de Cargo.toml change sur main
-# et qu'aucune release vX.Y.Z n'existe, on construit l'installateur, on photographie
-# l'app sur Windows et on crée la release (notes : docs/releases/vX.Y.Z.md).
+# et qu'aucune release vX.Y.Z n'existe, on construit l'installateur et on crée la release (notes :
+# docs/releases/vX.Y.Z.md, captures dans docs/screenshots ; seul l'installateur est joint).
 # L'app lit la dernière release pour son bouton « Mise à jour ».
 name: Release
 
@@ -60,29 +60,8 @@ jobs:
             dist/ScreenApp-Setup-*.exe
             target/x86_64-pc-windows-gnu/release/ScreenApp.exe
 
-  shots:
-    needs: [check, build]
-    runs-on: windows-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: build
-      - name: Captures de l'app
-        shell: pwsh
-        run: |
-          $exe = Get-ChildItem -Recurse -Filter ScreenApp.exe | Select-Object -First 1
-          $p = Start-Process $exe.FullName -ArgumentList '--shots', "$PWD\shots" -PassThru
-          if (-not $p.WaitForExit(180000)) { $p.Kill() }
-          Get-ChildItem shots
-          Get-Content "$env:APPDATA\ScreenApp\screenapp.log" -ErrorAction SilentlyContinue
-      - uses: actions/upload-artifact@v4
-        with:
-          name: shots
-          path: shots/*.png
-
   release:
-    needs: [check, build, shots]
+    needs: [check, build]
     if: always() && needs.build.result == 'success'
     runs-on: ubuntu-latest
     steps:
@@ -91,11 +70,6 @@ jobs:
         with:
           name: build
           path: build
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: shots
-          path: shots
       - name: Notes de version
         run: |
           V="${{ needs.check.outputs.version }}"
@@ -104,14 +78,10 @@ jobs:
             echo "<p align=\"center\"><img src=\"https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/res/logo.png\" width=\"96\"></p>"
             echo
             if [ -f "docs/releases/v$V.md" ]; then cat "docs/releases/v$V.md"; fi
-            if ls shots/*.png >/dev/null 2>&1; then
-              echo
-              echo "## Screenshots"
-              echo
-              for n in home capture upload history viewer; do
-                if [ -f "shots/$n-en-dark.png" ]; then echo "<img src=\"$URL/$n-en-dark.png\" width=\"720\">"; echo; fi
-              done
-            fi
+            # Deux captures, hébergées dans le dépôt (docs/screenshots), pas en pièces jointes.
+            RAW="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/docs/screenshots"
+            echo
+            echo "<p align=\"center\"><img src=\"$RAW/home-en.png\" width=\"420\"> <img src=\"$RAW/viewer-en.png\" width=\"420\"></p>"
             echo
             echo "## Install"
             echo
@@ -133,9 +103,7 @@ jobs:
           name: ScreenApp ${{ needs.check.outputs.version }}
           body_path: notes.md
           make_latest: true
-          files: |
-            build/dist/ScreenApp-Setup-*.exe
-            shots/*.png
+          files: build/dist/ScreenApp-Setup-*.exe
       # Une seule release officielle : toutes les autres versions (et leurs tags) sont supprimées.
       - name: Ne garder que cette version
         env:
