@@ -20,6 +20,27 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const ACCENT: u32 = 0x0042A9FC;
 
+/// Assombrit des pixels BGRA (×0,4) ; boucle simple, rapide même sur deux grands écrans.
+fn darken(src: &[u8]) -> Vec<u8> {
+    let mut out = vec![255u8; src.len()];
+    for (o, p) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+        o[0] = p[0] / 5 * 2;
+        o[1] = p[1] / 5 * 2;
+        o[2] = p[2] / 5 * 2;
+    }
+    out
+}
+
+fn union(a: RECT, b: RECT) -> RECT {
+    if a.right <= a.left || a.bottom <= a.top {
+        return b;
+    }
+    if b.right <= b.left || b.bottom <= b.top {
+        return a;
+    }
+    RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) }
+}
+
 /// DC mémoire + DIB section, libérés au drop.
 struct Surface {
     dc: HDC,
@@ -102,6 +123,7 @@ struct State {
     picking: bool,              // outil « Sélection » actif
     anchor: Option<(i32, i32)>, // début de la zone en mode studio
     bar_at: (i32, i32, i32),    // origine x, y et largeur du moniteur de la barre
+    dirty: RECT,                // zone touchée par le dernier dessin des éléments mobiles
 }
 
 thread_local! {
@@ -154,11 +176,7 @@ fn select(img: &Image, annotate: bool, rect_only: bool) -> (Option<Image>, Optio
         };
         RegisterClassExW(&wc); // échoue sans conséquence si déjà enregistrée
 
-        let dim: Vec<u8> = img
-            .px
-            .chunks_exact(4)
-            .flat_map(|p| [p[0] / 5 * 2, p[1] / 5 * 2, p[2] / 5 * 2, 255])
-            .collect();
+        let dim = darken(&img.px);
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         let state = State {
@@ -185,6 +203,7 @@ fn select(img: &Image, annotate: bool, rect_only: bool) -> (Option<Image>, Optio
             picking: true,
             anchor: None,
             bar_at: monitor_at(pt, img),
+            dirty: RECT { left: 0, top: 0, right: 0, bottom: 0 },
         };
         drop(dim);
         STATE.with(|s| *s.borrow_mut() = Some(state));
@@ -208,7 +227,13 @@ fn select(img: &Image, annotate: bool, rect_only: bool) -> (Option<Image>, Optio
                     }
                 });
             }
+            // Masquée par DWM le temps du premier dessin : jamais de carré blanc à l'ouverture.
+            let on: i32 = 1;
+            windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, 13 /* DWMWA_CLOAK */, &on as *const i32 as _, 4);
             ShowWindow(hwnd, SW_SHOW);
+            UpdateWindow(hwnd);
+            let off: i32 = 0;
+            windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, 13, &off as *const i32 as _, 4);
             force_foreground(hwnd);
             let mut msg: MSG = std::mem::zeroed();
             while !with(|st| st.done).unwrap_or(true) {
@@ -263,8 +288,7 @@ unsafe fn monitor_at(pt: POINT, img: &Image) -> (i32, i32, i32) {
 unsafe fn dim_of(e: &Edit) -> Surface {
     let len = (e.base.w * e.base.h * 4) as usize;
     let src = std::slice::from_raw_parts(e.comp.bits, len);
-    let dim: Vec<u8> = src.chunks_exact(4).flat_map(|p| [p[0] / 5 * 2, p[1] / 5 * 2, p[2] / 5 * 2, 255]).collect();
-    Surface::new(e.base.w, e.base.h, Some(&dim))
+    Surface::new(e.base.w, e.base.h, Some(&darken(src)))
 }
 
 /// Découpe la zone `r` dans l'image composée (annotations comprises).
@@ -291,7 +315,37 @@ unsafe fn force_foreground(hwnd: HWND) {
 }
 
 unsafe fn redraw(hwnd: HWND) {
+    with(|st| st.dirty = RECT { left: 0, top: 0, right: st.w, bottom: st.h });
     InvalidateRect(hwnd, null(), 0);
+}
+
+/// Rectangle qui contient tout ce qui bouge avec la souris : sélection et sa taille,
+/// loupe, rappel des touches, barre d'outils, trait en cours (tout l'écran dans ce cas).
+fn moving_bounds(st: &State) -> RECT {
+    let s = st.scale;
+    let (x, y) = st.cur;
+    let full = RECT { left: 0, top: 0, right: st.w, bottom: st.h };
+    if matches!(&st.mode, Mode::Edit(e) if e.drawing.is_some() || e.text.is_some()) {
+        return full;
+    }
+    // Loupe (dans n'importe quel coin autour du curseur) + rappel des touches.
+    let reach = (24.0 * s + 15.0 * (8.0 * s).round() + 30.0 * s) as i32 + 4;
+    let hint_w = (900.0 * s) as i32;
+    let mut r = RECT { left: x - reach.max(hint_w), top: y - reach, right: x + reach.max(hint_w), bottom: y + reach };
+    let sel = match &st.mode {
+        Mode::Select { anchor: Some(a) } => Some(norm(*a, st.cur)),
+        Mode::Edit(_) if st.studio && st.picking => st.anchor.map(|a| norm(a, st.cur)),
+        _ => None,
+    };
+    if let Some(z) = sel {
+        let pad = (34.0 * s) as i32;
+        r = union(r, RECT { left: z.left - pad, top: z.top - pad, right: z.right + pad, bottom: z.bottom + pad });
+    }
+    if let Some(l) = toolbar_layout(st) {
+        let b = l.bar;
+        r = union(r, RECT { left: b.left, top: b.top, right: b.right.max(b.left + (420.0 * s) as i32), bottom: b.bottom + (40.0 * s) as i32 });
+    }
+    RECT { left: r.left.max(0), top: r.top.max(0), right: r.right.min(st.w), bottom: r.bottom.min(st.h) }
 }
 
 fn finish(result: Option<Image>) {
@@ -454,7 +508,11 @@ unsafe fn paint(hwnd: HWND) {
     let hdc = BeginPaint(hwnd, &mut ps);
     with(|st| {
         let b = st.back.dc;
-        BitBlt(b, 0, 0, st.w, st.h, st.dim.dc, 0, 0, SRCCOPY);
+        // On ne recompose que la zone à repeindre : le reste du tampon est déjà à jour.
+        let p = ps.rcPaint;
+        let saved_clip = SaveDC(b);
+        IntersectClipRect(b, p.left, p.top, p.right, p.bottom);
+        BitBlt(b, p.left, p.top, p.right - p.left, p.bottom - p.top, st.dim.dc, p.left, p.top, SRCCOPY);
         let accent = CreateSolidBrush(ACCENT);
 
         let sel = match &st.mode {
@@ -476,7 +534,7 @@ unsafe fn paint(hwnd: HWND) {
             Mode::Edit(e) if st.studio && st.picking => {
                 // Studio, outil Sélection : écran (dessins compris) assombri, zone en clair.
                 let src = e.dim.as_ref().map(|d| d.dc).unwrap_or(e.comp.dc);
-                BitBlt(b, 0, 0, st.w, st.h, src, 0, 0, SRCCOPY);
+                BitBlt(b, p.left, p.top, p.right - p.left, p.bottom - p.top, src, p.left, p.top, SRCCOPY);
                 match st.anchor {
                     Some(a) => {
                         let r = norm(a, st.cur);
@@ -491,7 +549,7 @@ unsafe fn paint(hwnd: HWND) {
             }
             Mode::Edit(e) if st.studio => {
                 // Studio, outil de dessin : l'écran en clair, on dessine dessus.
-                BitBlt(b, 0, 0, st.w, st.h, e.comp.dc, 0, 0, SRCCOPY);
+                BitBlt(b, p.left, p.top, p.right - p.left, p.bottom - p.top, e.comp.dc, p.left, p.top, SRCCOPY);
                 if let Some(s) = &e.drawing {
                     annotate::draw_gdi(b, s);
                 }
@@ -545,7 +603,7 @@ unsafe fn paint(hwnd: HWND) {
             toolbar::draw(b, &l, &look, st.scale);
         }
 
-        let p = ps.rcPaint;
+        RestoreDC(b, saved_clip);
         BitBlt(hdc, p.left, p.top, p.right - p.left, p.bottom - p.top, b, p.left, p.top, SRCCOPY);
     });
     EndPaint(hwnd, &ps);
@@ -798,7 +856,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                 }
             });
-            redraw(hwnd);
+            // Ne repeindre que l'ancienne et la nouvelle place des éléments mobiles.
+            let area = with(|st| {
+                let now = moving_bounds(st);
+                let r = union(st.dirty, now);
+                st.dirty = now;
+                r
+            });
+            match area {
+                Some(r) => {
+                    InvalidateRect(hwnd, &r, 0);
+                }
+                None => redraw(hwnd),
+            }
             0
         }
         WM_LBUTTONDOWN => {
