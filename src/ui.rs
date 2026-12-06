@@ -208,12 +208,16 @@ enum Act {
     TourNext,
     TourPrev,
     TourFinish,
+    TourSkip,
+    TourBlock,
     CaptureRegion,
     CaptureFull,
     CaptureGif,
     HistOpen(usize),
     HistCopy(usize),
     HistFolder(usize),
+    HistDelete(usize),
+    ViewDelete,
     HistClear,
     OpenFolder,
     ToggleSave,
@@ -308,6 +312,7 @@ struct Viewer {
     s: f32,           // pixels réels par DIP
 }
 
+const IC_DELETE: &str = "\u{E74D}";
 const IC_BACK: &str = "\u{E72B}";
 const IC_EDIT: &str = "\u{E70F}";
 const IC_COPY: &str = "\u{E8C8}";
@@ -346,17 +351,20 @@ unsafe fn draw_viewer(p: &mut Painter, v: &mut Viewer, dpi: f32) {
     p.button(R::new(x0, 20.0, 104.0, 34.0), "Retour", Some(IC_BACK), false, Act::ViewBack);
     let name = std::path::Path::new(&v.entry.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tx = x0 + 120.0;
-    let tw = wdt - 120.0 - 330.0;
+    let tw = wdt - 120.0;
     p.left(&name, &p.f.body_bold, R::new(tx, 18.0, tw, 20.0), P().text);
     p.left(&format!("{} × {} · {} · {}", v.img.w, v.img.h, v.format.ext().to_uppercase(), v.entry.when), &p.f.small_line, R::new(tx, 38.0, tw, 18.0), P().muted);
-    let zx = x0 + wdt - 324.0;
-    p.button(R::new(zx, 20.0, 34.0, 34.0), "\u{2212}", None, false, Act::ViewZoom(0));
-    v.canvas = R::new(x0, 70.0, wdt, WIN_H - 70.0 - 72.0);
+    v.canvas = R::new(x0, 70.0, wdt, WIN_H - 70.0 - 56.0 - 50.0);
     let k = v.scale();
-    p.center(&format!("{:.0} %", k * v.s * 100.0), &p.f.body_bold, R::new(zx + 34.0, 20.0, 60.0, 34.0), P().text);
-    p.button(R::new(zx + 94.0, 20.0, 34.0, 34.0), "+", None, false, Act::ViewZoom(1));
-    p.chip(R::new(zx + 136.0, 20.0, 96.0, 34.0), "Ajuster", v.zoom <= 0.0, Act::ViewZoom(2));
-    p.chip(R::new(zx + 240.0, 20.0, 84.0, 34.0), "100 %", v.zoom == 1.0, Act::ViewZoom(3));
+    // Zoom sous l'image, à droite ; l'aide à gauche.
+    let zy = v.canvas.y + v.canvas.h + 8.0;
+    let zx = x0 + wdt - 324.0;
+    p.button(R::new(zx, zy, 34.0, 32.0), "\u{2212}", None, false, Act::ViewZoom(0));
+    p.center(&format!("{:.0} %", k * v.s * 100.0), &p.f.body_bold, R::new(zx + 34.0, zy, 60.0, 32.0), P().text);
+    p.button(R::new(zx + 94.0, zy, 34.0, 32.0), "+", None, false, Act::ViewZoom(1));
+    p.chip(R::new(zx + 136.0, zy, 96.0, 32.0), "Ajuster", v.zoom <= 0.0, Act::ViewZoom(2));
+    p.chip(R::new(zx + 240.0, zy, 84.0, 32.0), "100 %", v.zoom == 1.0, Act::ViewZoom(3));
+    p.left("Molette : zoom · Glisser : déplacer", &p.f.small_line, R::new(x0, zy, wdt - 336.0, 32.0), P().subtle);
 
     // Zone d'image.
     let c = v.canvas;
@@ -392,7 +400,22 @@ unsafe fn draw_viewer(p: &mut Painter, v: &mut Viewer, dpi: f32) {
     p.button(R::new(x0 + 132.0, by, 112.0, 36.0), "Copier", Some(IC_COPY), false, Act::ViewCopy);
     p.button(R::new(x0 + 252.0, by, 112.0, 36.0), "Dossier", Some(IC_FOLDER), false, Act::ViewFolder);
     p.button(R::new(x0 + 372.0, by, 112.0, 36.0), "Windows", Some(IC_OPEN), false, Act::ViewExternal);
-    p.left("Molette : zoom · Glisser : déplacer · Échap : retour", &p.f.small, R::new(x0 + 500.0, by - 2.0, wdt - 500.0, 40.0), P().subtle);
+    p.button(R::new(x0 + wdt - 124.0, by, 124.0, 36.0), "Supprimer", Some(IC_DELETE), false, Act::ViewDelete);
+}
+
+/// Supprime une capture : fichier à la corbeille (récupérable) et entrée retirée de l'historique.
+unsafe fn delete_entry(i: Option<usize>, e: &crate::history::Entry) {
+    if !crate::history::recycle(&e.path) {
+        crate::notify_always_info("Suppression impossible", &e.path);
+        return;
+    }
+    if let Some(i) = i {
+        crate::history::remove(i);
+    }
+    with(|u| {
+        u.thumbs.remove(&e.thumb);
+        u.history = crate::history::load();
+    });
 }
 
 /// Ouvre une entrée de l'historique dans la visionneuse intégrée (ou l'app de Windows si ce n'est pas une image).
@@ -549,6 +572,7 @@ struct Fonts {
     small_line: IDWriteTextFormat,
     label: IDWriteTextFormat,
     key: IDWriteTextFormat,
+    #[allow(dead_code)]
     body_wrap: IDWriteTextFormat,
     small_wrap: IDWriteTextFormat,
     icon: IDWriteTextFormat,
@@ -579,7 +603,8 @@ struct Ui {
     thumbs: std::collections::HashMap<String, Option<(u32, u32, Vec<u8>)>>,
     menu: Option<Menu>,
     viewer: Option<Viewer>,
-    log: Option<(Vec<String>, usize)>, // journal affiché : lignes, lignes masquées en bas
+    log: Option<(Vec<String>, usize)>,
+    tour: usize, // étape de la visite guidée (premier lancement) // journal affiché : lignes, lignes masquées en bas
 }
 
 thread_local! {
@@ -690,6 +715,7 @@ pub fn open(main: HWND, page: Option<Page>) {
                 menu: None,
                 viewer: None,
                 log: None,
+                tour: 0,
             })
         });
         let _ = welcome;
@@ -919,6 +945,7 @@ impl Painter<'_> {
             self.stroke(r, R_CTRL, if hov { P().off } else { P().stroke }, 1.0);
         }
         match icon {
+            Some(ic) if label.is_empty() => self.center(ic, &self.f.icon, r, fg),
             Some(ic) => {
                 let iw = 16.0;
                 let tw = self.measure(label, &self.f.body_bold);
@@ -1057,6 +1084,7 @@ unsafe fn render(u: &mut Ui) {
     rt.BeginDraw();
     rt.Clear(Some(&P().bg));
     {
+        MARKS.with(|m| m.borrow_mut().clear());
         let mut p = Painter { rt: &rt, f: &u.fonts, hits: &mut hits, hover: u.hover };
         draw_sidebar(&mut p, u.page, &c);
         let content = R::new(SIDE_W + 40.0, 0.0, WIN_W - SIDE_W - 80.0, WIN_H);
@@ -1095,6 +1123,12 @@ unsafe fn render(u: &mut Ui) {
         if let Some(m) = &u.menu {
             draw_menu(&mut p, m);
             u.edit_rect = None; // le champ natif passerait par-dessus la liste
+        }
+        if !c.welcome_done && u.menu.is_none() {
+            draw_tour(&mut p, u.tour);
+            if TOUR.get(u.tour).is_some_and(|t| t.0 != Page::Upload) {
+                u.edit_rect = None;
+            }
         }
     }
     if rt.EndDraw(None, None).is_err() {
@@ -1140,31 +1174,7 @@ unsafe fn draw_sidebar(p: &mut Painter, page: Page, c: &config::Config) {
         y += 40.0;
     }
 
-    // Visite guidée du premier lancement : une carte qui suit les pages.
-    if !c.welcome_done {
-        if let Some(i) = TOUR.iter().position(|(pg, _, _)| *pg == page) {
-            let (_, title, text) = TOUR[i];
-            let tc = R::new(10.0, 344.0, SIDE_W - 20.0, 134.0);
-            p.fill(tc, R_CARD, P().card);
-            p.stroke(tc, R_CARD, P().accent, 1.0);
-            let step = if i == 0 { "Visite guidée".to_string() } else { format!("Étape {i} sur {}", TOUR.len() - 1) };
-            p.left(&step.to_uppercase(), &p.f.label, R::new(tc.x + 12.0, tc.y + 8.0, tc.w - 24.0, 16.0), P().accent);
-            p.left(title, &p.f.body_bold, R::new(tc.x + 12.0, tc.y + 26.0, tc.w - 24.0, 20.0), P().text);
-            p.left(text, &p.f.small, R::new(tc.x + 12.0, tc.y + 46.0, tc.w - 24.0, 46.0), P().muted);
-            let last = i == TOUR.len() - 1;
-            let bw = (tc.w - 32.0) / 2.0;
-            if i > 0 {
-                p.button(R::new(tc.x + 12.0, tc.y + 96.0, bw, 28.0), "Précédent", None, false, Act::TourPrev);
-            }
-            p.button(
-                R::new(tc.x + 20.0 + bw, tc.y + 96.0, bw, 28.0),
-                if last { "Terminer" } else { "Suivant" },
-                None,
-                true,
-                if last { Act::TourFinish } else { Act::TourNext },
-            );
-        }
-    }
+    mark(0, R::new(8.0, 84.0, SIDE_W - 16.0, 6.0 * 40.0 + 4.0));
 
     // Mise à jour disponible : ligne cliquable au-dessus de l'état.
     if let crate::update::Status::Available { version, .. } = crate::update_status() {
@@ -1198,34 +1208,83 @@ fn kind_label(e: &crate::history::Entry) -> String {
 }
 
 /// Étapes de la visite guidée : page, titre, explication.
-const TOUR: [(Page, &str, &str); 4] = [
-    (Page::Home, "Bienvenue", "Trois étapes rapides, puis ScreenApp file dans la zone de notification."),
-    (Page::Capture, "Tes captures", "Dossier ou presse-papiers seul, format, son, barre de dessin."),
-    (Page::Keys, "Tes touches", "Clique une touche puis appuie sur la combinaison voulue."),
-    (Page::Upload, "Tes envois", "Où partent images, fichiers et textes. Teste avec le bouton."),
+/// Visite guidée : page, zone mise en avant (voir `mark`), titre, explication.
+const TOUR: [(Page, u8, &str, &str); 5] = [
+    (Page::Home, 1, "Capturer en un clic", "Lance une capture d'ici ou avec tes touches. Un clic sur l'icône de ScreenApp, près de l'horloge, fait pareil."),
+    (Page::Capture, 2, "Où vont tes captures", "Enregistrées dans un dossier, rangées par mois, ou seulement copiées dans le presse-papiers."),
+    (Page::Keys, 3, "Tes touches", "Clique sur un raccourci puis appuie sur la combinaison voulue."),
+    (Page::Upload, 4, "Tes envois", "Choisis où partent images, fichiers et textes, puis vérifie avec Tester."),
+    (Page::Home, 0, "Tout est ici", "Ferme la fenêtre quand tu veux : ScreenApp reste près de l'horloge. Clic droit sur son icône pour la rouvrir."),
 ];
 
-unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
-    let mut y;
-    if !c.welcome_done {
-        // Premier lancement : une carte sobre, l'accent ne sert qu'au bouton.
-        let b = R::new(r.x, 28.0, r.w, 128.0);
-        p.card(b);
-        p.fill(R::new(b.x, b.y + 16.0, 2.0, b.h - 32.0), 1.0, P().accent);
-        p.left("Bienvenue dans ScreenApp", &p.f.title, R::new(b.x + 22.0, b.y + 14.0, b.w - 44.0, 34.0), P().text);
-        p.left(
-            "Une visite en 3 étapes pour tout régler une fois pour toutes : où vont tes captures, tes touches, et où partent tes envois.",
-            &p.f.body_wrap,
-            R::new(b.x + 22.0, b.y + 50.0, b.w - 44.0, 40.0),
-            P().muted,
-        );
-        p.button(R::new(b.x + 22.0, b.y + 86.0, 180.0, 30.0), "Commencer la visite", None, true, Act::TourNext);
-        p.button(R::new(b.x + 212.0, b.y + 86.0, 110.0, 30.0), "Passer", None, false, Act::TourFinish);
-        y = b.y + b.h + 22.0;
-    } else {
-        page_header(p, r, "Accueil", "Une touche, une zone, c'est copié.");
-        y = 108.0;
+thread_local! {
+    /// Zones repérées au dernier dessin, pour la visite guidée.
+    static MARKS: RefCell<Vec<(u8, R)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn mark(id: u8, r: R) {
+    MARKS.with(|m| m.borrow_mut().push((id, r)));
+}
+
+/// Visite guidée : tout est assombri sauf la zone à régler, entourée d'ambre, avec une bulle d'explication.
+unsafe fn draw_tour(p: &mut Painter, step: usize) {
+    let Some(&(_, id, title, text)) = TOUR.get(step) else { return };
+    let Some(t) = MARKS.with(|m| m.borrow().iter().find(|(i, _)| *i == id).map(|(_, r)| *r)) else { return };
+    let t = t.inset(-6.0, -6.0);
+    let shade = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.62 };
+    let around = [
+        R::new(0.0, 0.0, WIN_W, t.y.max(0.0)),
+        R::new(0.0, t.y + t.h, WIN_W, (WIN_H - t.y - t.h).max(0.0)),
+        R::new(0.0, t.y, t.x.max(0.0), t.h),
+        R::new(t.x + t.w, t.y, (WIN_W - t.x - t.w).max(0.0), t.h),
+    ];
+    for r in around {
+        p.fill(r, 0.0, shade);
+        p.hit(r, Act::TourBlock); // le reste de la fenêtre ne réagit pas pendant la visite
     }
+    p.stroke(t, R_CARD + 2.0, P().accent, 2.0);
+
+    // Bulle : sous la zone si possible, sinon au-dessus, sinon à droite, sinon dedans.
+    let (bw, bh) = (372.0, 168.0);
+    let x = (t.x + t.w / 2.0 - bw / 2.0).clamp(12.0, WIN_W - bw - 12.0);
+    let (bx, by) = if t.y + t.h + 12.0 + bh <= WIN_H - 8.0 {
+        (x, t.y + t.h + 12.0)
+    } else if t.y - 12.0 - bh >= 8.0 {
+        (x, t.y - 12.0 - bh)
+    } else if t.x + t.w + 12.0 + bw <= WIN_W - 8.0 {
+        (t.x + t.w + 12.0, (t.y + 16.0).min(WIN_H - bh - 12.0))
+    } else {
+        (t.x + t.w - bw - 16.0, t.y + t.h - bh - 16.0)
+    };
+    let b = R::new(bx, by, bw, bh);
+    p.hit(b, Act::TourBlock);
+    p.fill(R::new(b.x, b.y + 4.0, b.w, b.h), R_CARD, D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.3 });
+    p.fill(b, R_CARD, P().card);
+    p.stroke(b, R_CARD, P().accent, 1.0);
+    let label = format!("{} {} / {}", crate::i18n::tr("Visite guidée"), step + 1, TOUR.len());
+    p.left(&label.to_uppercase(), &p.f.label, R::new(b.x + 16.0, b.y + 12.0, b.w - 32.0, 16.0), P().accent);
+    p.left(title, &p.f.body_bold, R::new(b.x + 16.0, b.y + 32.0, b.w - 32.0, 20.0), P().text);
+    p.left(text, &p.f.small_wrap, R::new(b.x + 16.0, b.y + 56.0, b.w - 32.0, 54.0), P().muted);
+    let last = step + 1 == TOUR.len();
+    let yb = b.y + b.h - 44.0;
+    if !last {
+        p.button(R::new(b.x + 16.0, yb, 84.0, 30.0), "Passer", None, false, Act::TourSkip);
+    }
+    if step > 0 {
+        p.button(R::new(b.x + b.w - 16.0 - 112.0 - 8.0 - 112.0, yb, 112.0, 30.0), "Précédent", None, false, Act::TourPrev);
+    }
+    p.button(
+        R::new(b.x + b.w - 16.0 - 112.0, yb, 112.0, 30.0),
+        if last { "Terminer" } else { "Suivant" },
+        None,
+        true,
+        if last { Act::TourFinish } else { Act::TourNext },
+    );
+}
+
+unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
+    page_header(p, r, "Accueil", "Une touche, une zone, c'est copié.");
+    let mut y = 108.0;
 
     // Quatre actions, en liste : icône, nom, description, touche.
     p.section("Capturer", R::new(r.x, y, r.w, 16.0));
@@ -1245,6 +1304,7 @@ unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
         (IC_WINDOW, "La fenêtre active", "Celle au premier plan, sans son ombre", config::hotkey_text(c.hk_window), Act::Nav(Page::Keys)),
     ];
     let list = R::new(r.x, y, r.w, rows.len() as f32 * rh);
+    mark(1, list);
     p.card(list);
     for (i, (ic, title, desc, key, act)) in rows.into_iter().enumerate() {
         let row = R::new(list.x, y, list.w, rh);
@@ -1290,6 +1350,7 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
     page_header(p, r, "Capture", "Où vont tes captures, dans quel format, et comment.");
     // Carte « destination ».
     let card = R::new(r.x, 108.0, r.w, 3.0 * 60.0 + 8.0);
+    mark(2, card);
     p.card(card);
     let row_h = 60.0;
     let mut y = card.y + 4.0;
@@ -1354,7 +1415,7 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
 
     // Tuiles d'options.
     let tiles: [(&str, &str, bool, Act); 6] = [
-        ("Barre de dessin dès l'appui", "Sinon : capture directe, Maj pour dessiner.", c.capture_toolbar, Act::ToggleAnnotate),
+        ("Barre de dessin dès l'appui", "Sinon, Maj pour dessiner.", c.capture_toolbar, Act::ToggleAnnotate),
         ("Son de capture", "Un petit déclic à chaque capture.", c.sound, Act::ToggleSound),
         ("Afficher le curseur", "La souris apparaît sur l'image.", c.cursor, Act::ToggleCursor),
         ("Masquer les icônes du bureau", "Le temps de la capture seulement.", c.hide_icons, Act::ToggleHideIcons),
@@ -1382,6 +1443,7 @@ unsafe fn draw_keys(p: &mut Painter, r: R, c: &config::Config, recording: Option
     page_header(p, r, "Raccourcis", "Clique sur une touche puis appuie sur la combinaison de ton choix.");
     let rh = 60.0;
     let card = R::new(r.x, 104.0, r.w, 5.0 * rh + 12.0);
+    mark(3, card);
     p.card(card);
     let mut y = card.y + 4.0;
     for (i, title, desc, hk) in [
@@ -1435,6 +1497,7 @@ unsafe fn draw_upload(
 
     let row_h = 62.0;
     let card = R::new(r.x, 112.0, r.w, 3.0 * row_h + 8.0);
+    mark(4, card);
     p.card(card);
     let rows = [
         (0u8, IC_CAMERA, "Images", "Captures d'écran", &c.image_dest),
@@ -1578,28 +1641,28 @@ unsafe fn draw_history(
         } else {
             "Presse-papiers seulement".to_string()
         };
-        let tx = row.x + 94.0;
-        let tw = row.w - 94.0 - 250.0;
-        p.left(&name, &p.f.body_bold, R::new(tx, row.y + 8.0, tw, 20.0), P().text);
-        let mut sub = format!("{} · {}", kind_label(e), e.when);
-        if !e.link.is_empty() {
-            sub += &format!(" · {}", e.link);
-        }
-        p.left(&sub, &p.f.small_line, R::new(tx, row.y + 28.0, tw, 18.0), if e.kind == "GIF" { P().accent } else { P().muted });
+        // Boutons à droite d'abord : le nom prend toute la place qui reste.
         let mut bx = row.x + row.w - 12.0;
         let by = row.y + (row.h - 32.0) / 2.0;
+        bx -= 32.0;
+        p.button(R::new(bx, by, 32.0, 32.0), "", Some(IC_DELETE), false, Act::HistDelete(i));
+        if exists {
+            bx -= 40.0;
+            p.button(R::new(bx, by, 32.0, 32.0), "", Some(IC_FOLDER), false, Act::HistFolder(i));
+        }
         if !e.link.is_empty() {
-            bx -= 84.0;
-            p.button(R::new(bx, by, 84.0, 32.0), "Lien", Some(IC_LINK), false, Act::HistCopy(i));
-            bx -= 8.0;
+            bx -= 40.0;
+            p.button(R::new(bx, by, 32.0, 32.0), "", Some(IC_LINK), false, Act::HistCopy(i));
         }
         if exists {
-            bx -= 76.0;
-            p.button(R::new(bx, by, 76.0, 32.0), "Dossier", None, false, Act::HistFolder(i));
-            bx -= 8.0;
-            bx -= 72.0;
+            bx -= 80.0;
             p.button(R::new(bx, by, 72.0, 32.0), "Ouvrir", None, false, Act::HistOpen(i));
         }
+        let tx = row.x + 94.0;
+        let tw = bx - tx - 12.0;
+        p.left(&name, &p.f.body_bold, R::new(tx, row.y + 8.0, tw, 20.0), P().text);
+        let sub = format!("{} · {}", kind_label(e), e.when);
+        p.left(&sub, &p.f.small_line, R::new(tx, row.y + 28.0, tw, 18.0), if e.kind == "GIF" { P().accent } else { P().muted });
         y += rh;
     }
 }
@@ -1796,6 +1859,18 @@ unsafe fn act(a: Act) {
             });
         }
         Act::ViewEdit => edit_in_viewer(hwnd, main),
+        Act::ViewDelete => {
+            if let Some(Some(e)) = with(|u| u.viewer.as_ref().map(|v| v.entry.clone())) {
+                let i = crate::history::load().iter().position(|x| x.when == e.when && x.path == e.path);
+                delete_entry(i, &e);
+                with(|u| u.viewer = None);
+            }
+        }
+        Act::HistDelete(i) => {
+            if let Some(e) = with(|u| u.history.get(i).cloned()).flatten() {
+                delete_entry(Some(i), &e);
+            }
+        }
         Act::ViewCopy => {
             if let Some(Some(img)) = with(|u| u.viewer.as_ref().map(|v| v.img.clone())) {
                 crate::output::copy_image(main, &img);
@@ -1814,11 +1889,19 @@ unsafe fn act(a: Act) {
             }
         }
         Act::TourNext | Act::TourPrev => {
-            let cur = with(|u| u.page).unwrap_or(Page::Home);
-            let i = TOUR.iter().position(|(pg, _, _)| *pg == cur).unwrap_or(0);
-            let j = if a == Act::TourNext { (i + 1).min(TOUR.len() - 1) } else { i.saturating_sub(1) };
-            with(|u| u.page = TOUR[j].0);
+            with(|u| {
+                let j = if a == Act::TourNext { (u.tour + 1).min(TOUR.len() - 1) } else { u.tour.saturating_sub(1) };
+                u.tour = j;
+                u.page = TOUR[j].0;
+                u.menu = None;
+                u.viewer = None;
+                u.log = None;
+            });
         }
+        Act::TourSkip => {
+            config::update(|c| c.welcome_done = true);
+        }
+        Act::TourBlock => {}
         Act::TourFinish => {
             // Configuration terminée : la fenêtre se ferme, ScreenApp reste dans la zone de notification.
             config::update(|c| c.welcome_done = true);
@@ -2232,7 +2315,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_SETCURSOR => {
             if (lp & 0xFFFF) as u32 == HTCLIENT {
-                let hand = with(|u| u.hover.is_some_and(|a| a != Act::MenuClose)).unwrap_or(false);
+                let hand = with(|u| u.hover.is_some_and(|a| a != Act::MenuClose && a != Act::TourBlock)).unwrap_or(false);
                 let mut pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut pt);
                 ScreenToClient(hwnd, &mut pt);
@@ -2332,49 +2415,125 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 }
 
 /// Mode `--shots <dossier>` : photographie chaque page de la fenêtre (pour les notes de version).
+/// Photo de la zone client de la fenêtre.
+unsafe fn snap_window(h: HWND) -> Option<crate::capture::Image> {
+    let mut rc: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut rc);
+    let mut pt = POINT { x: 0, y: 0 };
+    ClientToScreen(h, &mut pt);
+    let (cw, ch) = (rc.right, rc.bottom);
+    if cw <= 0 || ch <= 0 {
+        return None;
+    }
+    let screen = GetDC(null_mut());
+    let mem = CreateCompatibleDC(screen);
+    let bmp = CreateCompatibleBitmap(screen, cw, ch);
+    let old = SelectObject(mem, bmp);
+    BitBlt(mem, 0, 0, cw, ch, screen, pt.x, pt.y, SRCCOPY | CAPTUREBLT);
+    let mut bi = crate::capture::bitmap_info(cw, -ch);
+    let mut px = vec![0u8; (cw * ch * 4) as usize];
+    GetDIBits(mem, bmp, 0, ch as u32, px.as_mut_ptr() as _, &mut bi, DIB_RGB_COLORS);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(null_mut(), screen);
+    for p in px.chunks_mut(4) {
+        p[3] = 255;
+    }
+    Some(crate::capture::Image { x: 0, y: 0, w: cw, h: ch, px })
+}
+
+/// Mode `--shots <dossier>` : photographie chaque écran de l'app, en anglais et en français,
+/// en thème sombre et clair (README, notes de version, et repérage des textes coupés).
+/// Noms : `<écran>-<langue>-<thème>.png`, par exemple `home-en-dark.png`.
 pub fn shots(main: HWND, dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir);
-    let pages = [
-        (Page::Home, "accueil"),
-        (Page::Capture, "capture"),
-        (Page::Keys, "raccourcis"),
-        (Page::Upload, "envoi"),
-        (Page::About, "a-propos"),
-    ];
     unsafe {
-        for (page, name) in pages {
-            open(main, Some(page));
-            let Some(h) = with(|u| u.hwnd) else { return };
-            SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-            SetCursorPos(0, 0);
-            pump(100);
-            with(|u| u.hover = None);
-            InvalidateRect(h, null(), 0);
-            pump(600);
-            let mut rc: RECT = std::mem::zeroed();
-            GetClientRect(h, &mut rc);
-            let mut pt = POINT { x: 0, y: 0 };
-            ClientToScreen(h, &mut pt);
-            let (cw, ch) = (rc.right, rc.bottom);
-            let screen = GetDC(null_mut());
-            let mem = CreateCompatibleDC(screen);
-            let bmp = CreateCompatibleBitmap(screen, cw, ch);
-            let old = SelectObject(mem, bmp);
-            BitBlt(mem, 0, 0, cw, ch, screen, pt.x, pt.y, SRCCOPY | CAPTUREBLT);
-            let mut bi = crate::capture::bitmap_info(cw, -ch);
-            let mut px = vec![0u8; (cw * ch * 4) as usize];
-            GetDIBits(mem, bmp, 0, ch as u32, px.as_mut_ptr() as _, &mut bi, DIB_RGB_COLORS);
-            SelectObject(mem, old);
-            DeleteObject(bmp);
-            DeleteDC(mem);
-            ReleaseDC(null_mut(), screen);
-            for p in px.chunks_mut(4) {
-                p[3] = 255;
+        // Quelques entrées d'historique, faites à partir d'une vraie photo de l'accueil.
+        open(main, Some(Page::Home));
+        let Some(h) = with(|u| u.hwnd) else { return };
+        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetCursorPos(0, 0);
+        pump(700);
+        crate::history::clear();
+        if let Some(img) = snap_window(h) {
+            let sample = std::env::temp_dir().join("ScreenApp-samples");
+            let _ = std::fs::create_dir_all(&sample);
+            for (n, (kind, link)) in [("Zone", ""), ("Fenêtre", "https://files.catbox.moe/k3x9qa.png"), ("Écran", "https://gofile.io/d/Xa12Bc")].into_iter().enumerate() {
+                let path = sample.join(format!("Capture_2026-12-0{}_21-1{n}-04.png", 6 - n));
+                if let Some(png) = crate::output::encode_png(&img) {
+                    let _ = std::fs::write(&path, png);
+                }
+                crate::history::add(kind, &path.to_string_lossy(), link, Some(&img));
             }
-            let img = crate::capture::Image { x: 0, y: 0, w: cw, h: ch, px };
-            if let Some(png) = crate::output::encode_png(&img) {
-                let _ = std::fs::write(dir.join(format!("{name}.png")), png);
-                crate::log::line(&format!("Capture de page : {name} ({cw}x{ch})"));
+        }
+        crate::log::line("Capture de page : exemple de journal");
+        for lang in ["en", "fr"] {
+            for theme in ["dark", "light"] {
+                crate::i18n::apply(lang);
+                let mut c = config::get();
+                c.theme = theme.into();
+                config::set_current(c);
+                apply_theme();
+                let screens: [(&str, Page, u8); 10] = [
+                    ("tour", Page::Capture, 4),
+                    ("home", Page::Home, 0),
+                    ("capture", Page::Capture, 0),
+                    ("shortcuts", Page::Keys, 0),
+                    ("upload", Page::Upload, 0),
+                    ("hosts", Page::Upload, 1),
+                    ("history", Page::History, 0),
+                    ("viewer", Page::History, 2),
+                    ("about", Page::About, 0),
+                    ("log", Page::About, 3),
+                ];
+                for (name, page, extra) in screens {
+                    open(main, Some(page));
+                    let Some(h) = with(|u| u.hwnd) else { return };
+                    with(|u| {
+                        u.page = page;
+                        u.menu = None;
+                        u.viewer = None;
+                        u.log = None;
+                        u.hover = None;
+                    });
+                    InvalidateRect(h, null(), 0);
+                    pump(250);
+                    match extra {
+                        1 => pick_dest(h, 0),
+                        2 => {
+                            if let Some(e) = crate::history::load().first().cloned() {
+                                open_viewer(&e);
+                            }
+                        }
+                        3 => {
+                            with(|u| u.log = Some((read_log(), 0)));
+                        }
+                        4 => {
+                            let mut c = config::get();
+                            c.welcome_done = false;
+                            config::set_current(c);
+                            with(|u| u.tour = 1);
+                        }
+                        _ => {}
+                    }
+                    SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    SetCursorPos(0, 0);
+                    with(|u| u.hover = None);
+                    InvalidateRect(h, null(), 0);
+                    pump(500);
+                    if let Some(img) = snap_window(h) {
+                        if let Some(png) = crate::output::encode_png(&img) {
+                            let _ = std::fs::write(dir.join(format!("{name}-{lang}-{theme}.png")), png);
+                            crate::log::line(&format!("Capture de page : {name}-{lang}-{theme} ({}x{})", img.w, img.h));
+                        }
+                    }
+                    if extra == 4 {
+                        let mut c = config::get();
+                        c.welcome_done = true;
+                        config::set_current(c);
+                    }
+                }
             }
         }
     }

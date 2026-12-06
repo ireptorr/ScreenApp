@@ -22,10 +22,69 @@
 ScreenApp is a screenshot tool for Windows that stays out of your way. Press a key, draw on the screen, select an area: the capture is copied, saved and, if you want, uploaded with the link in your clipboard. The whole app is a single executable under 1 MB that idles at 0 % CPU in the notification area.
 
 <p align="center">
-  <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/accueil.png" alt="ScreenApp home screen" width="760">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="https://github.com/ireptorr/ScreenApp/releases/latest/download/home-en-light.png">
+    <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/home-en-dark.png" alt="ScreenApp home screen" width="760">
+  </picture>
 </p>
 
 ## Features
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/capture.svg" width="40" align="left">&nbsp;<b>Capture anything</b><br>
+      &nbsp;Area, full screen across all monitors, active window or animated GIF.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/draw.svg" width="40" align="left">&nbsp;<b>Draw before you capture</b><br>
+      &nbsp;Arrow, text, highlighter, blur… with a palette, hex field and eyedropper.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/share.svg" width="40" align="left">&nbsp;<b>Share in one step</b><br>
+      &nbsp;Automatic upload, link in your clipboard, preview in the notification.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/explorer.svg" width="40" align="left">&nbsp;<b>Send from Explorer</b><br>
+      &nbsp;Right-click any file and pick <i>Send with ScreenApp</i>.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/game.svg" width="40" align="left">&nbsp;<b>Works over games</b><br>
+      &nbsp;Frames come straight from the GPU: no more black fullscreen captures.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/history.svg" width="40" align="left">&nbsp;<b>Find it again</b><br>
+      &nbsp;History with thumbnails, built-in viewer, zoom, edit and delete.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/keyboard.svg" width="40" align="left">&nbsp;<b>Your shortcuts</b><br>
+      &nbsp;Remap everything, Print Screen included. Annotate with keys 1 to 6.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/lock.svg" width="40" align="left">&nbsp;<b>Private by default</b><br>
+      &nbsp;Anonymous uploads are link-only, never listed publicly.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/theme.svg" width="40" align="left">&nbsp;<b>Dark or light, EN or FR</b><br>
+      &nbsp;Follows Windows by default, switch anytime.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/update.svg" width="40" align="left">&nbsp;<b>Always up to date</b><br>
+      &nbsp;One click in the app installs the new version.
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary><b>More details</b></summary>
 
 **Capture**
 - Area, full screen (all monitors) or active window, each with its own shortcut.
@@ -54,16 +113,39 @@ ScreenApp is a screenshot tool for Windows that stays out of your way. Press a k
 - English and French, dark and light themes, following Windows by default.
 - One-click updates from the app.
 
+</details>
+
 ## Screenshots
 
 <p align="center">
-  <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/capture.png" alt="Capture settings" width="760">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="https://github.com/ireptorr/ScreenApp/releases/latest/download/capture-en-light.png">
+    <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/capture-en-dark.png" alt="Capture settings" width="760">
+  </picture>
 </p>
 <p align="center">
-  <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/raccourcis.png" alt="Keyboard shortcuts" width="760">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="https://github.com/ireptorr/ScreenApp/releases/latest/download/shortcuts-en-light.png">
+    <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/shortcuts-en-dark.png" alt="Keyboard shortcuts" width="760">
+  </picture>
 </p>
 <p align="center">
-  <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/envoi.png" alt="Upload settings" width="760">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="https://github.com/ireptorr/ScreenApp/releases/latest/download/upload-en-light.png">
+    <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/upload-en-dark.png" alt="Upload settings" width="760">
+  </picture>
+</p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="https://github.com/ireptorr/ScreenApp/releases/latest/download/history-en-light.png">
+    <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/history-en-dark.png" alt="History" width="760">
+  </picture>
+</p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="https://github.com/ireptorr/ScreenApp/releases/latest/download/viewer-en-light.png">
+    <img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/viewer-en-dark.png" alt="Built-in viewer" width="760">
+  </picture>
 </p>
 
 ## Install

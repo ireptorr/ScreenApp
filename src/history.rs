@@ -182,6 +182,36 @@ pub fn set_link(name: &str, link: &str) {
     save(v);
 }
 
+/// Retire l'entrée n° i (ordre de `load`, plus récente d'abord) et sa miniature.
+pub fn remove(i: usize) -> Option<Entry> {
+    let mut v = load();
+    if i >= v.len() {
+        return None;
+    }
+    let e = v.remove(i);
+    if !e.thumb.is_empty() {
+        let _ = std::fs::remove_file(thumbs_dir().join(&e.thumb));
+    }
+    save(v);
+    Some(e)
+}
+
+/// Envoie un fichier à la corbeille (récupérable), sans fenêtre de confirmation.
+pub fn recycle(path: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW};
+    if path.is_empty() || !std::path::Path::new(path).exists() {
+        return true;
+    }
+    let mut from: Vec<u16> = path.encode_utf16().collect();
+    from.push(0);
+    from.push(0); // liste terminée par deux zéros
+    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.wFunc = FO_DELETE;
+    op.pFrom = from.as_ptr();
+    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16;
+    unsafe { SHFileOperationW(&mut op) == 0 }
+}
+
 pub fn clear() {
     let _ = std::fs::remove_file(file());
     let _ = std::fs::remove_dir_all(thumbs_dir());

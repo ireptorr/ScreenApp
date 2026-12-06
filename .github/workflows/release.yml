@@ -18,11 +18,13 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       exists: ${{ steps.v.outputs.exists }}
+      rebuild: ${{ steps.v.outputs.rebuild }}
     steps:
       - uses: actions/checkout@v4
       - id: v
         env:
           GH_TOKEN: ${{ github.token }}
+          MSG: ${{ github.event.head_commit.message }}
         run: |
           VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -31,10 +33,12 @@ jobs:
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
+          # « [rebuild] » dans le message du commit : on remplace la release existante (même version).
+          if printf '%s' "$MSG" | grep -q '\[rebuild\]'; then echo "rebuild=true" >> "$GITHUB_OUTPUT"; else echo "rebuild=false" >> "$GITHUB_OUTPUT"; fi
 
   build:
     needs: check
-    if: needs.check.outputs.exists == 'false'
+    if: needs.check.outputs.exists == 'false' || needs.check.outputs.rebuild == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -69,7 +73,7 @@ jobs:
         run: |
           $exe = Get-ChildItem -Recurse -Filter ScreenApp.exe | Select-Object -First 1
           $p = Start-Process $exe.FullName -ArgumentList '--shots', "$PWD\shots" -PassThru
-          if (-not $p.WaitForExit(60000)) { $p.Kill() }
+          if (-not $p.WaitForExit(180000)) { $p.Kill() }
           Get-ChildItem shots
           Get-Content "$env:APPDATA\ScreenApp\screenapp.log" -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
@@ -104,8 +108,8 @@ jobs:
               echo
               echo "## Screenshots"
               echo
-              for n in accueil capture raccourcis envoi a-propos; do
-                if [ -f "shots/$n.png" ]; then echo "<img src=\"$URL/$n.png\" width=\"720\">"; echo; fi
+              for n in home capture upload history viewer; do
+                if [ -f "shots/$n-en-dark.png" ]; then echo "<img src=\"$URL/$n-en-dark.png\" width=\"720\">"; echo; fi
               done
             fi
             echo
@@ -116,6 +120,11 @@ jobs:
             echo "Télécharge **ScreenApp-Setup-$V.exe** ci-dessous et lance-le (sans droits administrateur). Déjà installée ? Le bouton **Mettre à jour** de l'onglet À propos s'occupe de tout."
           } > notes.md
           cat notes.md
+      - name: Remplacer la release existante ([rebuild])
+        if: needs.check.outputs.rebuild == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete "v${{ needs.check.outputs.version }}" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
       - name: Publier la release
         uses: softprops/action-gh-release@v2
         with:
@@ -127,14 +136,15 @@ jobs:
           files: |
             build/dist/ScreenApp-Setup-*.exe
             shots/*.png
-      # Une seule release officielle : à partir de la 1.0, les anciennes versions 0.x
-      # (et leurs tags) sont supprimées. Sans effet une fois qu'il n'en reste plus.
-      - name: Supprimer les anciennes versions 0.x
-        if: ${{ !startsWith(needs.check.outputs.version, '0.') }}
+      # Une seule release officielle : toutes les autres versions (et leurs tags) sont supprimées.
+      - name: Ne garder que cette version
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for t in $(gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName -q '.[].tagName' | grep '^v0\.' || true); do
-            echo "Suppression de $t"
-            gh release delete "$t" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          KEEP="v${{ needs.check.outputs.version }}"
+          for t in $(gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName -q '.[].tagName'); do
+            if [ "$t" != "$KEEP" ]; then
+              echo "Suppression de $t"
+              gh release delete "$t" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            fi
           done
