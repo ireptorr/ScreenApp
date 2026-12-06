@@ -34,6 +34,7 @@ jobs:
   windows:
     needs: build
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -42,7 +43,10 @@ jobs:
         shell: pwsh
         run: |
           $setup = Get-ChildItem -Filter ScreenApp-Setup-*.exe | Select-Object -First 1
-          $p = Start-Process $setup.FullName -ArgumentList '/S' -PassThru -Wait
+          # L'installateur relance ScreenApp à la fin : on attend l'installateur seul, pas l'app.
+          $p = Start-Process $setup.FullName -ArgumentList '/S' -PassThru
+          $p.WaitForExit(120000) | Out-Null
+          Start-Sleep -Seconds 3
           "Code de sortie de l'installateur : $($p.ExitCode)" | Tee-Object -FilePath install.txt
           $exe = "$env:LOCALAPPDATA\Programs\ScreenApp\ScreenApp.exe"
           if (Test-Path $exe) { "OK    Installé : $exe ($((Get-Item $exe).Length) octets)" | Tee-Object -FilePath install.txt -Append }
@@ -71,7 +75,8 @@ jobs:
         run: |
           $dir = "$env:LOCALAPPDATA\Programs\ScreenApp"
           Get-Process ScreenApp -ErrorAction SilentlyContinue | Stop-Process -Force
-          $p = Start-Process "$dir\Desinstaller.exe" -ArgumentList '/S', "_?=$dir" -PassThru -Wait
+          $p = Start-Process "$dir\Desinstaller.exe" -ArgumentList '/S', "_?=$dir" -PassThru
+          $p.WaitForExit(120000) | Out-Null
           Remove-Item "$dir\Desinstaller.exe" -ErrorAction SilentlyContinue
           if (Test-Path "$dir\ScreenApp.exe") { "ÉCHEC ScreenApp.exe encore présent" | Tee-Object -FilePath install.txt -Append }
           else { "OK    Désinstallé" | Tee-Object -FilePath install.txt -Append }
