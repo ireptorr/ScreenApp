@@ -90,7 +90,8 @@ fn main() {
     unsafe {
         // Une seule instance : relancer l'app rouvre simplement sa fenêtre.
         let mutex = CreateMutexW(null(), 1, wide("Local\\ScreenAppSingleInstance").as_ptr());
-        if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+        let shooting = std::env::args().any(|a| a == "--shots");
+        if !shooting && (mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS) {
             let other = FindWindowW(wide("ScreenAppMain").as_ptr(), null());
             if !other.is_null() && !background {
                 AllowSetForegroundWindow(u32::MAX); // ASFW_ANY
@@ -128,8 +129,9 @@ fn main() {
         let mut config = Config::load().unwrap_or_default();
         if shots.is_some() {
             config.welcome_done = true;
+        } else {
+            config.save();
         }
-        config.save();
         hotkeys::set(config.hotkeys());
         config::set_current(config.clone());
         log::line(&format!(
