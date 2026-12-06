@@ -3,10 +3,12 @@
 
 #![windows_subsystem = "windows"]
 
+mod annotate;
 mod autostart;
 mod capture;
 mod output;
 mod overlay;
+mod toolbar;
 mod util;
 
 use std::cell::{Cell, RefCell};
@@ -139,7 +141,6 @@ unsafe fn do_capture(hwnd: HWND, region: bool) {
     if let Some(full) = capture::grab_virtual_screen() {
         let img = if region {
             overlay::select_region(&full)
-                .map(|r| full.crop(r.left, r.top, r.right - r.left, r.bottom - r.top))
         } else {
             Some(full)
         };

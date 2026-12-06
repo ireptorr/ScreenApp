@@ -1,59 +1,124 @@
-//! Sélection d'une zone sur l'écran figé.
-//! Fenêtre plein écran (tous moniteurs) : image assombrie, zone sélectionnée en clair.
-//! Clic-glisser pour sélectionner, Échap ou clic droit pour annuler.
+//! Sélection d'une zone sur l'écran figé, puis annotation avant validation.
+//!
+//! 1. Sélection : écran assombri, clic-glisser pour choisir la zone (affichée en clair).
+//! 2. Édition : barre d'outils sous la zone (rectangle, flèche, crayon, texte,
+//!    surligneur, flou), puis Entrée / double-clic / ✓ pour valider.
+//! Échap annule tout ; clic droit en édition revient à la sélection.
 
+use crate::annotate::{self, make_font, Shape, Tool, PALETTE};
 use crate::capture::{bitmap_info, Image};
-use crate::util::{point_from_lparam, wide};
+use crate::toolbar::{self, Btn};
+use crate::util::{loword, point_from_lparam, wide};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+const ACCENT: u32 = 0x00EB6325;
+
+/// DC mémoire + DIB section, libérés au drop.
+struct Surface {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+}
+
+impl Surface {
+    unsafe fn new(w: i32, h: i32, src: Option<&[u8]>) -> Surface {
+        let screen = GetDC(null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let bi = bitmap_info(w, -h);
+        let mut bits: *mut core::ffi::c_void = null_mut();
+        let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        ReleaseDC(null_mut(), screen);
+        if let (Some(src), false) = (src, bits.is_null()) {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), bits as *mut u8, src.len());
+        }
+        let old = SelectObject(dc, bmp);
+        Surface { dc, bmp, old, bits: bits as *mut u8 }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+struct TextEdit {
+    hwnd: HWND,
+    font: HFONT,
+    brush: HBRUSH,
+    at: (i32, i32),
+    height: i32,
+    color: u32,
+}
+
+struct Edit {
+    sel: RECT,
+    base: Image,   // pixels de la zone, sans annotation
+    comp: Surface, // zone + annotations
+    shapes: Vec<Shape>,
+    drawing: Option<Shape>,
+    text: Option<TextEdit>,
+}
+
+enum Mode {
+    Select { anchor: Option<(i32, i32)> },
+    Edit(Box<Edit>),
+}
+
 struct State {
+    full: *const Image,
     w: i32,
     h: i32,
-    bright_dc: HDC,
-    dim_dc: HDC,
-    back_dc: HDC,
-    objs: Vec<(HDC, HGDIOBJ, HGDIOBJ)>, // (dc, ancien objet, bitmap créé)
-    anchor: Option<(i32, i32)>,
+    bright: Surface,
+    dim: Surface,
+    back: Surface,
+    mode: Mode,
     cur: (i32, i32),
+    tool: Tool,
+    color: usize,
+    size: i32,
+    scale: f32,
+    hover: Option<Btn>,
     done: bool,
-    result: Option<RECT>,
+    result: Option<Image>,
 }
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
-const CLASS: &str = "CaptOverlay";
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    STATE.with(|s| s.borrow_mut().as_mut().map(f))
+}
 
 fn norm(a: (i32, i32), b: (i32, i32)) -> RECT {
     RECT { left: a.0.min(b.0), top: a.1.min(b.1), right: a.0.max(b.0) + 1, bottom: a.1.max(b.1) + 1 }
 }
 
-unsafe fn make_dc(screen: HDC, w: i32, h: i32, src: Option<&[u8]>) -> (HDC, HGDIOBJ, HGDIOBJ) {
-    let dc = CreateCompatibleDC(screen);
-    let bi = bitmap_info(w, -h);
-    let mut bits: *mut core::ffi::c_void = null_mut();
-    let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-    if let (Some(src), false) = (src, bits.is_null()) {
-        std::ptr::copy_nonoverlapping(src.as_ptr(), bits as *mut u8, src.len());
-    }
-    let old = SelectObject(dc, bmp);
-    (dc, old, bmp)
+fn inside(r: &RECT, p: (i32, i32)) -> bool {
+    p.0 >= r.left && p.0 < r.right && p.1 >= r.top && p.1 < r.bottom
 }
 
-/// Affiche le sélecteur et renvoie la zone choisie (coordonnées de l'image), ou None.
-pub fn select_region(img: &Image) -> Option<RECT> {
+/// Affiche le sélecteur ; renvoie la zone choisie, annotations comprises.
+pub fn select_region(img: &Image) -> Option<Image> {
     unsafe {
         let hinst = GetModuleHandleW(null());
-        let class = wide(CLASS);
+        let class = wide("CaptOverlay");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinst,
             hCursor: LoadCursorW(null_mut(), IDC_CROSS),
@@ -62,134 +127,374 @@ pub fn select_region(img: &Image) -> Option<RECT> {
         };
         RegisterClassExW(&wc); // échoue sans conséquence si déjà enregistrée
 
-        let screen = GetDC(null_mut());
         let dim: Vec<u8> = img
             .px
             .chunks_exact(4)
             .flat_map(|p| [p[0] / 5 * 2, p[1] / 5 * 2, p[2] / 5 * 2, 255])
             .collect();
-        let bright = make_dc(screen, img.w, img.h, Some(&img.px));
-        let dimmed = make_dc(screen, img.w, img.h, Some(&dim));
-        let back = make_dc(screen, img.w, img.h, None);
-        ReleaseDC(null_mut(), screen);
-        drop(dim);
-
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
-        STATE.with(|s| {
-            *s.borrow_mut() = Some(State {
-                w: img.w,
-                h: img.h,
-                bright_dc: bright.0,
-                dim_dc: dimmed.0,
-                back_dc: back.0,
-                objs: vec![bright, dimmed, back],
-                anchor: None,
-                cur: (pt.x - img.x, pt.y - img.y),
-                done: false,
-                result: None,
-            })
-        });
+        let state = State {
+            full: img,
+            w: img.w,
+            h: img.h,
+            bright: Surface::new(img.w, img.h, Some(&img.px)),
+            dim: Surface::new(img.w, img.h, Some(&dim)),
+            back: Surface::new(img.w, img.h, None),
+            mode: Mode::Select { anchor: None },
+            cur: (pt.x - img.x, pt.y - img.y),
+            tool: Tool::Rect,
+            color: 0,
+            size: 3,
+            scale: 1.0,
+            hover: None,
+            done: false,
+            result: None,
+        };
+        drop(dim);
+        STATE.with(|s| *s.borrow_mut() = Some(state));
 
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class.as_ptr(),
             wide("Capt").as_ptr(),
             WS_POPUP,
-            img.x,
-            img.y,
-            img.w,
-            img.h,
-            null_mut(),
-            null_mut(),
-            hinst,
-            null(),
+            img.x, img.y, img.w, img.h,
+            null_mut(), null_mut(), hinst, null(),
         );
         if !hwnd.is_null() {
+            let dpi = GetDpiForWindow(hwnd);
+            with(|st| st.scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 });
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             SetFocus(hwnd);
             let mut msg: MSG = std::mem::zeroed();
-            while !STATE.with(|s| s.borrow().as_ref().map_or(true, |st| st.done)) {
+            while !with(|st| st.done).unwrap_or(true) {
                 if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
-                    // WM_QUIT : on le remet pour la boucle principale.
-                    PostQuitMessage(msg.wParam as i32);
+                    PostQuitMessage(msg.wParam as i32); // rendu à la boucle principale
                     break;
+                }
+                // Entrée / Échap dans la zone de texte : valider / annuler le texte.
+                if msg.message == WM_KEYDOWN {
+                    let key = msg.wParam as u16;
+                    let in_text = with(|st| match &st.mode {
+                        Mode::Edit(e) => e.text.as_ref().is_some_and(|t| t.hwnd == msg.hwnd),
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+                    if in_text && (key == VK_RETURN || key == VK_ESCAPE) {
+                        end_text(hwnd, key == VK_RETURN);
+                        continue;
+                    }
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            end_text(hwnd, false);
             DestroyWindow(hwnd);
         }
-
-        let st = STATE.with(|s| s.borrow_mut().take())?;
-        for (dc, old, bmp) in st.objs {
-            SelectObject(dc, old);
-            DeleteObject(bmp);
-            DeleteDC(dc);
-        }
-        st.result
+        STATE.with(|s| s.borrow_mut().take())?.result
     }
 }
 
-unsafe fn finish(result: Option<RECT>) {
-    STATE.with(|s| {
-        if let Some(st) = s.borrow_mut().as_mut() {
-            st.done = true;
-            st.result = result;
+unsafe fn redraw(hwnd: HWND) {
+    InvalidateRect(hwnd, null(), 0);
+}
+
+fn finish(result: Option<Image>) {
+    with(|st| {
+        st.done = true;
+        st.result = result;
+    });
+}
+
+/// Passe en mode édition sur la zone `sel`.
+unsafe fn begin_edit(sel: RECT) {
+    with(|st| {
+        let full = &*st.full;
+        let base = full.crop(sel.left, sel.top, sel.right - sel.left, sel.bottom - sel.top);
+        let comp = Surface::new(base.w, base.h, Some(&base.px));
+        st.mode = Mode::Edit(Box::new(Edit { sel, base, comp, shapes: Vec::new(), drawing: None, text: None }));
+    });
+}
+
+unsafe fn rerender(e: &mut Edit) {
+    annotate::render(e.comp.dc, e.comp.bits, &e.base.px, e.base.w, e.base.h, (e.sel.left, e.sel.top), &e.shapes);
+}
+
+unsafe fn validate(hwnd: HWND) {
+    end_text(hwnd, true);
+    let img = with(|st| match &mut st.mode {
+        Mode::Edit(e) => {
+            rerender(e);
+            let len = (e.base.w * e.base.h * 4) as usize;
+            let px = std::slice::from_raw_parts(e.comp.bits, len).to_vec();
+            Some(Image { x: e.base.x, y: e.base.y, w: e.base.w, h: e.base.h, px })
+        }
+        _ => None,
+    })
+    .flatten();
+    if img.is_some() {
+        finish(img);
+    }
+}
+
+unsafe fn undo(hwnd: HWND) {
+    with(|st| {
+        if let Mode::Edit(e) = &mut st.mode {
+            if e.shapes.pop().is_some() {
+                rerender(e);
+            }
         }
     });
+    redraw(hwnd);
+}
+
+fn current_color(st: &State) -> u32 {
+    PALETTE[st.color % PALETTE.len()]
+}
+
+/// Ouvre une petite zone de saisie à l'endroit cliqué (outil Texte).
+unsafe fn start_text(hwnd: HWND, p: (i32, i32)) {
+    let info = with(|st| {
+        let color = current_color(st);
+        let height = annotate::text_height(st.size);
+        match &st.mode {
+            Mode::Edit(e) => Some((color, height, e.sel)),
+            _ => None,
+        }
+    })
+    .flatten();
+    let Some((color, height, sel)) = info else { return };
+    let font = make_font(height, FW_SEMIBOLD as i32, "Segoe UI");
+    let width = (sel.right - p.0).max(height * 6);
+    let edit = CreateWindowExW(
+        0,
+        wide("EDIT").as_ptr(),
+        null(),
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+        p.0, p.1, width, height + height / 3,
+        hwnd, null_mut(), GetModuleHandleW(null()), null(),
+    );
+    if edit.is_null() {
+        DeleteObject(font);
+        return;
+    }
+    SendMessageW(edit, WM_SETFONT, font as usize, 1);
+    SendMessageW(edit, 0x00D3 /* EM_SETMARGINS */, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, 0);
+    // Fond contrasté pour que le texte reste lisible pendant la saisie.
+    let lum = (color & 0xFF) * 3 + ((color >> 8) & 0xFF) * 6 + ((color >> 16) & 0xFF);
+    let bg = if lum > 1200 { 0x00202020 } else { 0x00F5F5F5 };
+    let brush = CreateSolidBrush(bg);
+    with(|st| {
+        if let Mode::Edit(e) = &mut st.mode {
+            e.text = Some(TextEdit { hwnd: edit, font, brush, at: p, height, color });
+        }
+    });
+    SetFocus(edit);
+}
+
+/// Ferme la zone de saisie ; si `keep`, le texte devient une annotation.
+unsafe fn end_text(hwnd: HWND, keep: bool) {
+    let t = with(|st| match &mut st.mode {
+        Mode::Edit(e) => e.text.take(),
+        _ => None,
+    })
+    .flatten();
+    let Some(t) = t else { return };
+    let len = GetWindowTextLengthW(t.hwnd);
+    let mut buf = vec![0u16; len as usize + 1];
+    GetWindowTextW(t.hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    buf.truncate(len as usize);
+    DestroyWindow(t.hwnd);
+    DeleteObject(t.font);
+    DeleteObject(t.brush);
+    if keep && !buf.is_empty() {
+        with(|st| {
+            if let Mode::Edit(e) = &mut st.mode {
+                // Petit décalage pour coller à la position du texte dans la zone de saisie.
+                let shape = Shape::Text { at: (t.at.0, t.at.1 + t.height / 8), text: buf, color: t.color, height: t.height };
+                e.shapes.push(shape);
+                rerender(e);
+            }
+        });
+    }
+    SetFocus(hwnd);
+    redraw(hwnd);
+}
+
+unsafe fn press(hwnd: HWND, b: Btn) {
+    match b {
+        Btn::Tool(t) => {
+            with(|st| st.tool = t);
+        }
+        Btn::Color => {
+            with(|st| st.color = (st.color + 1) % PALETTE.len());
+        }
+        Btn::Undo => undo(hwnd),
+        Btn::Cancel => finish(None),
+        Btn::Ok => validate(hwnd),
+    }
+    redraw(hwnd);
+}
+
+fn toolbar_layout(st: &State) -> Option<toolbar::Layout> {
+    match &st.mode {
+        Mode::Edit(e) => Some(toolbar::layout(e.sel, st.w, st.h, st.scale)),
+        _ => None,
+    }
 }
 
 unsafe fn paint(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let hdc = BeginPaint(hwnd, &mut ps);
-    STATE.with(|s| {
-        let s = s.borrow();
-        let Some(st) = s.as_ref() else { return };
-        let b = st.back_dc;
-        BitBlt(b, 0, 0, st.w, st.h, st.dim_dc, 0, 0, SRCCOPY);
+    with(|st| {
+        let b = st.back.dc;
+        BitBlt(b, 0, 0, st.w, st.h, st.dim.dc, 0, 0, SRCCOPY);
+        let accent = CreateSolidBrush(ACCENT);
 
-        let accent = CreateSolidBrush(0x00EB6325); // bleu (BGR)
-        if let Some(a) = st.anchor {
-            let r = norm(a, st.cur);
-            BitBlt(b, r.left, r.top, r.right - r.left, r.bottom - r.top, st.bright_dc, r.left, r.top, SRCCOPY);
-            let mut f = r;
+        let sel = match &st.mode {
+            Mode::Select { anchor: Some(a) } => {
+                let r = norm(*a, st.cur);
+                BitBlt(b, r.left, r.top, r.right - r.left, r.bottom - r.top, st.bright.dc, r.left, r.top, SRCCOPY);
+                Some(r)
+            }
+            Mode::Select { anchor: None } => {
+                // Avant le clic : réticule.
+                let (x, y) = st.cur;
+                FillRect(b, &RECT { left: 0, top: y, right: st.w, bottom: y + 1 }, accent);
+                FillRect(b, &RECT { left: x, top: 0, right: x + 1, bottom: st.h }, accent);
+                None
+            }
+            Mode::Edit(e) => {
+                let r = e.sel;
+                BitBlt(b, r.left, r.top, r.right - r.left, r.bottom - r.top, e.comp.dc, 0, 0, SRCCOPY);
+                if let Some(s) = &e.drawing {
+                    let saved = SaveDC(b);
+                    IntersectClipRect(b, r.left, r.top, r.right, r.bottom);
+                    annotate::draw_gdi(b, s);
+                    RestoreDC(b, saved);
+                }
+                Some(r)
+            }
+        };
+
+        if let Some(r) = sel {
+            let mut f = RECT { left: r.left - 1, top: r.top - 1, right: r.right + 1, bottom: r.bottom + 1 };
             FrameRect(b, &f, accent);
-            f.left -= 1;
-            f.top -= 1;
-            f.right += 1;
-            f.bottom += 1;
+            f = RECT { left: f.left - 1, top: f.top - 1, right: f.right + 1, bottom: f.bottom + 1 };
             FrameRect(b, &f, accent);
 
-            // Étiquette "L × H" au-dessus (ou dans) la sélection.
-            let label: Vec<u16> =
-                format!(" {} × {} ", r.right - r.left, r.bottom - r.top).encode_utf16().collect();
-            let font = SelectObject(b, GetStockObject(DEFAULT_GUI_FONT));
+            // Étiquette "L × H" au-dessus de la sélection (ou dedans si pas la place).
+            let label: Vec<u16> = format!(" {} × {} ", r.right - r.left, r.bottom - r.top).encode_utf16().collect();
+            let font = make_font((12.0 * st.scale) as i32 + 2, FW_NORMAL as i32, "Segoe UI");
+            let of = SelectObject(b, font);
             let mut sz = SIZE { cx: 0, cy: 0 };
             GetTextExtentPoint32W(b, label.as_ptr(), label.len() as i32, &mut sz);
             let ly = if r.top - sz.cy - 4 >= 0 { r.top - sz.cy - 4 } else { r.top + 4 };
             let lx = r.left.min(st.w - sz.cx).max(0);
-            let bg = RECT { left: lx, top: ly, right: lx + sz.cx, bottom: ly + sz.cy };
-            FillRect(b, &bg, accent);
+            FillRect(b, &RECT { left: lx, top: ly, right: lx + sz.cx, bottom: ly + sz.cy }, accent);
             SetBkMode(b, TRANSPARENT as _);
             SetTextColor(b, 0x00FFFFFF);
             TextOutW(b, lx, ly, label.as_ptr(), label.len() as i32);
-            SelectObject(b, font);
-        } else {
-            // Avant le clic : réticule sur toute la largeur/hauteur.
-            let (x, y) = st.cur;
-            let h = RECT { left: 0, top: y, right: st.w, bottom: y + 1 };
-            let v = RECT { left: x, top: 0, right: x + 1, bottom: st.h };
-            FillRect(b, &h, accent);
-            FillRect(b, &v, accent);
+            SelectObject(b, of);
+            DeleteObject(font);
         }
         DeleteObject(accent);
+
+        if let Some(l) = toolbar_layout(st) {
+            let can_undo = matches!(&st.mode, Mode::Edit(e) if !e.shapes.is_empty());
+            let look = toolbar::Look { tool: st.tool, color: current_color(st), hover: st.hover, can_undo };
+            toolbar::draw(b, &l, &look, st.scale);
+        }
 
         let p = ps.rcPaint;
         BitBlt(hdc, p.left, p.top, p.right - p.left, p.bottom - p.top, b, p.left, p.top, SRCCOPY);
     });
     EndPaint(hwnd, &ps);
+}
+
+unsafe fn on_lbutton_down(hwnd: HWND, p: (i32, i32)) {
+    // Barre d'outils ?
+    if let Some(Some(b)) = with(|st| toolbar_layout(st).and_then(|l| toolbar::hit(&l, p.0, p.1))) {
+        press(hwnd, b);
+        return;
+    }
+    if with(|st| toolbar_layout(st).is_some_and(|l| toolbar::contains(&l, p.0, p.1))).unwrap_or(false) {
+        return;
+    }
+    let had_text = with(|st| matches!(&st.mode, Mode::Edit(e) if e.text.is_some())).unwrap_or(false);
+    if had_text {
+        end_text(hwnd, true);
+        return;
+    }
+    let text_tool = with(|st| match &mut st.mode {
+        Mode::Select { anchor } => {
+            *anchor = Some(p);
+            st.cur = p;
+            false
+        }
+        Mode::Edit(e) => {
+            if st.tool == Tool::Text {
+                inside(&e.sel, p)
+            } else {
+                let color = PALETTE[st.color % PALETTE.len()];
+                e.drawing = Shape::start(st.tool, p, color, st.size);
+                false
+            }
+        }
+    })
+    .unwrap_or(false);
+    if text_tool {
+        start_text(hwnd, p);
+    } else {
+        SetCapture(hwnd);
+    }
+    redraw(hwnd);
+}
+
+unsafe fn on_lbutton_up(hwnd: HWND) {
+    ReleaseCapture();
+    let to_edit = with(|st| match &mut st.mode {
+        Mode::Select { anchor } => {
+            let r = anchor.map(|a| norm(a, st.cur));
+            match r {
+                Some(r) if r.right - r.left > 3 && r.bottom - r.top > 3 => Some(r),
+                _ => {
+                    *anchor = None; // simple clic : on recommence
+                    None
+                }
+            }
+        }
+        Mode::Edit(e) => {
+            if let Some(s) = e.drawing.take() {
+                if s.is_meaningful() {
+                    e.shapes.push(s);
+                    rerender(e);
+                }
+            }
+            None
+        }
+    })
+    .flatten();
+    if let Some(r) = to_edit {
+        begin_edit(r);
+    }
+    redraw(hwnd);
+}
+
+unsafe fn on_key(hwnd: HWND, key: u16) {
+    let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+    match key {
+        VK_ESCAPE => finish(None),
+        VK_RETURN => validate(hwnd),
+        _ if ctrl && key == b'C' as u16 => validate(hwnd),
+        _ if ctrl && key == b'Z' as u16 => undo(hwnd),
+        _ if key == b'C' as u16 => press(hwnd, Btn::Color),
+        k if (b'1' as u16..=b'6' as u16).contains(&k) => press(hwnd, Btn::Tool(Tool::ALL[(k - b'1' as u16) as usize])),
+        k if (VK_NUMPAD1..=VK_NUMPAD6).contains(&k) => press(hwnd, Btn::Tool(Tool::ALL[(k - VK_NUMPAD1) as usize])),
+        _ => {}
+    }
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -199,59 +504,96 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             paint(hwnd);
             0
         }
+        WM_SETCURSOR => {
+            let over_bar = with(|st| toolbar_layout(st).is_some_and(|l| toolbar::contains(&l, st.cur.0, st.cur.1))).unwrap_or(false);
+            if loword(lp as usize) == HTCLIENT as u32 {
+                SetCursor(LoadCursorW(null_mut(), if over_bar { IDC_ARROW } else { IDC_CROSS }));
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_MOUSEMOVE => {
             let p = point_from_lparam(lp);
-            STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
-                    st.cur = (p.0.clamp(0, st.w - 1), p.1.clamp(0, st.h - 1));
+            with(|st| {
+                st.cur = (p.0.clamp(0, st.w - 1), p.1.clamp(0, st.h - 1));
+                st.hover = toolbar_layout(st).and_then(|l| toolbar::hit(&l, p.0, p.1));
+                if let Mode::Edit(e) = &mut st.mode {
+                    if let Some(s) = &mut e.drawing {
+                        s.drag_to(p);
+                    }
                 }
             });
-            // Tout redessiner reste simple et rapide (simples BitBlt en mémoire).
-            InvalidateRect(hwnd, null(), 0);
+            redraw(hwnd);
             0
         }
         WM_LBUTTONDOWN => {
-            let p = point_from_lparam(lp);
-            SetCapture(hwnd);
-            STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
-                    st.anchor = Some(p);
-                    st.cur = p;
-                }
-            });
-            InvalidateRect(hwnd, null(), 0);
+            on_lbutton_down(hwnd, point_from_lparam(lp));
             0
         }
         WM_LBUTTONUP => {
-            ReleaseCapture();
-            let r = STATE.with(|s| {
-                let s = s.borrow();
-                let st = s.as_ref()?;
-                Some(norm(st.anchor?, st.cur))
-            });
-            match r {
-                // Un simple clic sans glisser : on laisse l'utilisateur recommencer.
-                Some(r) if r.right - r.left > 2 && r.bottom - r.top > 2 => finish(Some(r)),
-                _ => {
-                    STATE.with(|s| {
-                        if let Some(st) = s.borrow_mut().as_mut() {
-                            st.anchor = None;
-                        }
-                    });
-                    InvalidateRect(hwnd, null(), 0);
-                }
+            on_lbutton_up(hwnd);
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            let p = point_from_lparam(lp);
+            let ok = with(|st| {
+                st.tool != Tool::Text && toolbar_layout(st).is_some_and(|l| !toolbar::contains(&l, p.0, p.1))
+            })
+            .unwrap_or(false);
+            if ok {
+                validate(hwnd);
+            } else {
+                on_lbutton_down(hwnd, p);
             }
             0
         }
         WM_RBUTTONUP => {
-            finish(None);
+            // Clic droit : en édition on revient à la sélection, sinon on annule.
+            let back = with(|st| matches!(st.mode, Mode::Edit(_))).unwrap_or(false);
+            if back {
+                end_text(hwnd, false);
+                with(|st| st.mode = Mode::Select { anchor: None });
+                redraw(hwnd);
+            } else {
+                finish(None);
+            }
             0
         }
-        WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
-            finish(None);
+        WM_MOUSEWHEEL => {
+            // Molette : épaisseur du trait / taille du texte / taille des blocs de flou.
+            let delta = ((wp >> 16) & 0xFFFF) as u16 as i16;
+            with(|st| st.size = (st.size + if delta > 0 { 1 } else { -1 }).clamp(1, 20));
+            redraw(hwnd);
             0
         }
-        WM_KILLFOCUS | WM_CLOSE => {
+        WM_KEYDOWN => {
+            on_key(hwnd, wp as u16);
+            0
+        }
+        WM_CTLCOLOREDIT => {
+            let info = with(|st| match &st.mode {
+                Mode::Edit(e) => e.text.as_ref().map(|t| (t.color, t.brush)),
+                _ => None,
+            })
+            .flatten();
+            if let Some((color, brush)) = info {
+                let dc = wp as HDC;
+                SetTextColor(dc, color);
+                let mut lb: LOGBRUSH = std::mem::zeroed();
+                GetObjectW(brush, std::mem::size_of::<LOGBRUSH>() as i32, &mut lb as *mut _ as _);
+                SetBkColor(dc, lb.lbColor);
+                return brush as LRESULT;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_ACTIVATE => {
+            // Une autre fenêtre passe devant (Alt+Tab...) : on annule.
+            if loword(wp) == WA_INACTIVE as u32 {
+                finish(None);
+            }
+            0
+        }
+        WM_CLOSE => {
             finish(None);
             0
         }
