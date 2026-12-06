@@ -261,4 +261,12 @@ static TABLE: &[(&str, &str)] = &[
     ("Gratuit : crée un compte sur imgbb.com, puis « Get API key » sur la page qui s'ouvre, et colle la clé ici. Tes images restent dans ton compte et s'affichent en aperçu sur Discord. Si ImgBB refuse un envoi, l'image part sur Catbox.", "Free: create an account on imgbb.com, click “Get API key” on the page that opens and paste the key here. Your images stay in your account and show a preview on Discord. If ImgBB rejects an upload, the image goes to Catbox."),
     ("Supprimer", "Delete"),
     ("Suppression impossible", "Couldn't delete"),
+    ("Capturer en un clic", "Capture in one click"),
+    ("Lance une capture d'ici ou avec tes touches. Un clic sur l'icône de ScreenApp, près de l'horloge, fait pareil.", "Start a capture from here or with your keys. Clicking the ScreenApp icon next to the clock does the same."),
+    ("Où vont tes captures", "Where your captures go"),
+    ("Enregistrées dans un dossier, rangées par mois, ou seulement copiées dans le presse-papiers.", "Saved in a folder, sorted by month, or only copied to the clipboard."),
+    ("Clique sur un raccourci puis appuie sur la combinaison voulue.", "Click a shortcut, then press the keys you want."),
+    ("Choisis où partent images, fichiers et textes, puis vérifie avec Tester.", "Choose where images, files and text go, then check with Test."),
+    ("Tout est ici", "Everything is here"),
+    ("Ferme la fenêtre quand tu veux : ScreenApp reste près de l'horloge. Clic droit sur son icône pour la rouvrir.", "Close the window whenever you like: ScreenApp stays next to the clock. Right-click its icon to reopen it."),
 ];

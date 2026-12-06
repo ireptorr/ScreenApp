@@ -88,3 +88,15 @@ jobs:
         with:
           name: test
           path: out
+      # Les artefacts ne sont pas lisibles depuis tous les environnements : les photos
+      # principales sont aussi écrites dans le journal du job (base64 entre deux repères).
+      - name: Photos dans le journal
+        if: always()
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem out\shots\*-dark.png, out\overlay-*.png -ErrorAction SilentlyContinue
+          foreach ($f in $files) {
+            "===PNG $($f.Name)==="
+            [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+            "===FIN==="
+          }
