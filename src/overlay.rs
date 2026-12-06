@@ -1530,3 +1530,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
+
+/// Test automatique (`--selftest`) : ouvre la palette de la sélection en cours.
+pub fn test_open_palette() {
+    with(|st| set_palette(st, true));
+    unsafe {
+        let h = FindWindowW(wide("ScreenAppOverlay").as_ptr(), null());
+        if !h.is_null() {
+            InvalidateRect(h, null(), 0);
+            UpdateWindow(h);
+        }
+    }
+}

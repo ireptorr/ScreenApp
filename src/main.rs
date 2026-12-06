@@ -18,6 +18,7 @@ mod log;
 mod output;
 mod overlay;
 mod recorder;
+mod selftest;
 mod toolbar;
 mod ui;
 mod update;
@@ -98,7 +99,7 @@ fn main() {
     unsafe {
         // Une seule instance : relancer l'app rouvre simplement sa fenêtre.
         let mutex = CreateMutexW(null(), 1, wide("Local\\ScreenAppSingleInstance").as_ptr());
-        let shooting = std::env::args().any(|a| a == "--shots");
+        let shooting = std::env::args().any(|a| a == "--shots" || a == "--selftest");
         if !shooting && (mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS) {
             let other = FindWindowW(wide("ScreenAppMain").as_ptr(), null());
             if let (false, Some((dest, path))) = (other.is_null(), &upload_arg) {
@@ -142,6 +143,8 @@ fn main() {
         MAIN.store(hwnd as isize, Relaxed);
 
         let shots = std::env::args().skip_while(|a| a != "--shots").nth(1);
+        let selftest = std::env::args().skip_while(|a| a != "--selftest").nth(1);
+        let shots = shots.or_else(|| selftest.clone().map(|_| String::new()));
         let first_run = Config::load().is_none() && shots.is_none();
         let mut config = Config::load().unwrap_or_default();
         if shots.is_some() {
@@ -161,6 +164,11 @@ fn main() {
             autostart::snipping_on_printscreen()
         ));
 
+        if let Some(dir) = selftest {
+            selftest::run(hwnd, std::path::Path::new(&dir));
+            CloseHandle(mutex);
+            return;
+        }
         if let Some(dir) = shots {
             ui::shots(hwnd, std::path::Path::new(&dir));
             CloseHandle(mutex);

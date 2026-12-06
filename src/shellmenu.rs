@@ -39,6 +39,18 @@ pub fn install() {
     }
 }
 
+/// Vrai si l'entrée existe dans le registre (test automatique).
+pub fn installed() -> bool {
+    unsafe {
+        let mut key: HKEY = null_mut();
+        let ok = RegOpenKeyExW(HKEY_CURRENT_USER, wide(&format!("{ROOT}\\command")).as_ptr(), 0, KEY_READ, &mut key) == ERROR_SUCCESS;
+        if ok {
+            RegCloseKey(key);
+        }
+        ok
+    }
+}
+
 /// Arguments `--upload <destination> <fichier>` de la ligne de commande.
 pub fn args() -> Option<(String, String)> {
     let a: Vec<String> = std::env::args().collect();

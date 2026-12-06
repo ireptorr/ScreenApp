@@ -1,0 +1,85 @@
+# Test automatique sur un vrai Windows, à chaque push hors de main :
+# installation silencieuse, auto-test (écran, enregistrement, raccourcis, clic droit,
+# corbeille, envois, sélection avec barre et palette), photos de chaque écran en
+# anglais/français et sombre/clair, puis désinstallation. Résultats dans l'artefact « test ».
+name: Test Windows
+
+on:
+  push:
+    branches-ignore: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Outils (Rust Windows, MinGW, NSIS)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 nsis
+          rustup target add x86_64-pc-windows-gnu
+      - name: Compiler
+        run: cargo build --release
+      - name: Installateur
+        run: |
+          mkdir -p dist
+          V=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          cd installer && makensis -V2 -DVERSION="$V" screenapp.nsi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build
+          path: dist/ScreenApp-Setup-*.exe
+
+  windows:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: build
+      - name: Installation silencieuse
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem -Filter ScreenApp-Setup-*.exe | Select-Object -First 1
+          $p = Start-Process $setup.FullName -ArgumentList '/S' -PassThru -Wait
+          "Code de sortie de l'installateur : $($p.ExitCode)" | Tee-Object -FilePath install.txt
+          $exe = "$env:LOCALAPPDATA\Programs\ScreenApp\ScreenApp.exe"
+          if (Test-Path $exe) { "OK    Installé : $exe ($((Get-Item $exe).Length) octets)" | Tee-Object -FilePath install.txt -Append }
+          else { "ÉCHEC ScreenApp.exe absent après installation" | Tee-Object -FilePath install.txt -Append }
+          $reg = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ScreenApp' -ErrorAction SilentlyContinue
+          if ($reg) { "OK    Entrée Applications : $($reg.DisplayName) $($reg.DisplayVersion)" | Tee-Object -FilePath install.txt -Append }
+          else { "ÉCHEC Entrée Applications absente" | Tee-Object -FilePath install.txt -Append }
+          Get-Process ScreenApp -ErrorAction SilentlyContinue | Stop-Process -Force
+      - name: Auto-test
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          $exe = "$env:LOCALAPPDATA\Programs\ScreenApp\ScreenApp.exe"
+          $p = Start-Process $exe -ArgumentList '--selftest', "$PWD\out" -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); "ÉCHEC auto-test bloqué (tué après 120 s)" | Add-Content out\selftest.txt }
+          Get-Content out\selftest.txt -ErrorAction SilentlyContinue
+      - name: Photos de chaque écran
+        shell: pwsh
+        run: |
+          $exe = "$env:LOCALAPPDATA\Programs\ScreenApp\ScreenApp.exe"
+          $p = Start-Process $exe -ArgumentList '--shots', "$PWD\out\shots" -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); "ÉCHEC photos bloquées" | Add-Content out\selftest.txt }
+          Get-ChildItem out\shots | Select-Object Name, Length
+      - name: Désinstallation silencieuse
+        shell: pwsh
+        run: |
+          $dir = "$env:LOCALAPPDATA\Programs\ScreenApp"
+          Get-Process ScreenApp -ErrorAction SilentlyContinue | Stop-Process -Force
+          $p = Start-Process "$dir\Desinstaller.exe" -ArgumentList '/S', "_?=$dir" -PassThru -Wait
+          Remove-Item "$dir\Desinstaller.exe" -ErrorAction SilentlyContinue
+          if (Test-Path "$dir\ScreenApp.exe") { "ÉCHEC ScreenApp.exe encore présent" | Tee-Object -FilePath install.txt -Append }
+          else { "OK    Désinstallé" | Tee-Object -FilePath install.txt -Append }
+          if (Test-Path 'HKCU:\Software\Classes\*\shell\ScreenApp') { "ÉCHEC clic droit encore présent" | Tee-Object -FilePath install.txt -Append }
+          else { "OK    Clic droit retiré" | Tee-Object -FilePath install.txt -Append }
+          Copy-Item install.txt out\
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test
+          path: out

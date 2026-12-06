@@ -259,4 +259,6 @@ static TABLE: &[(&str, &str)] = &[
     ("Colle ici ta clé API", "Paste your API key here"),
     ("ImgBB (clé gratuite, aperçu Discord)", "ImgBB (free key, Discord preview)"),
     ("Gratuit : crée un compte sur imgbb.com, puis « Get API key » sur la page qui s'ouvre, et colle la clé ici. Tes images restent dans ton compte et s'affichent en aperçu sur Discord. Si ImgBB refuse un envoi, l'image part sur Catbox.", "Free: create an account on imgbb.com, click “Get API key” on the page that opens and paste the key here. Your images stay in your account and show a preview on Discord. If ImgBB rejects an upload, the image goes to Catbox."),
+    ("Supprimer", "Delete"),
+    ("Suppression impossible", "Couldn't delete"),
 ];

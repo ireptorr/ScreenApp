@@ -214,6 +214,8 @@ enum Act {
     HistOpen(usize),
     HistCopy(usize),
     HistFolder(usize),
+    HistDelete(usize),
+    ViewDelete,
     HistClear,
     OpenFolder,
     ToggleSave,
@@ -308,6 +310,7 @@ struct Viewer {
     s: f32,           // pixels réels par DIP
 }
 
+const IC_DELETE: &str = "\u{E74D}";
 const IC_BACK: &str = "\u{E72B}";
 const IC_EDIT: &str = "\u{E70F}";
 const IC_COPY: &str = "\u{E8C8}";
@@ -351,7 +354,7 @@ unsafe fn draw_viewer(p: &mut Painter, v: &mut Viewer, dpi: f32) {
     p.left(&format!("{} × {} · {} · {}", v.img.w, v.img.h, v.format.ext().to_uppercase(), v.entry.when), &p.f.small_line, R::new(tx, 38.0, tw, 18.0), P().muted);
     let zx = x0 + wdt - 324.0;
     p.button(R::new(zx, 20.0, 34.0, 34.0), "\u{2212}", None, false, Act::ViewZoom(0));
-    v.canvas = R::new(x0, 70.0, wdt, WIN_H - 70.0 - 72.0);
+    v.canvas = R::new(x0, 70.0, wdt, WIN_H - 70.0 - 96.0);
     let k = v.scale();
     p.center(&format!("{:.0} %", k * v.s * 100.0), &p.f.body_bold, R::new(zx + 34.0, 20.0, 60.0, 34.0), P().text);
     p.button(R::new(zx + 94.0, 20.0, 34.0, 34.0), "+", None, false, Act::ViewZoom(1));
@@ -392,7 +395,23 @@ unsafe fn draw_viewer(p: &mut Painter, v: &mut Viewer, dpi: f32) {
     p.button(R::new(x0 + 132.0, by, 112.0, 36.0), "Copier", Some(IC_COPY), false, Act::ViewCopy);
     p.button(R::new(x0 + 252.0, by, 112.0, 36.0), "Dossier", Some(IC_FOLDER), false, Act::ViewFolder);
     p.button(R::new(x0 + 372.0, by, 112.0, 36.0), "Windows", Some(IC_OPEN), false, Act::ViewExternal);
-    p.left("Molette : zoom · Glisser : déplacer · Échap : retour", &p.f.small, R::new(x0 + 500.0, by - 2.0, wdt - 500.0, 40.0), P().subtle);
+    p.button(R::new(x0 + wdt - 124.0, by, 124.0, 36.0), "Supprimer", Some(IC_DELETE), false, Act::ViewDelete);
+    p.center("Molette : zoom · Glisser : déplacer · Échap : retour", &p.f.small_line, R::new(x0, c.y + c.h + 4.0, wdt, 18.0), P().subtle);
+}
+
+/// Supprime une capture : fichier à la corbeille (récupérable) et entrée retirée de l'historique.
+unsafe fn delete_entry(i: Option<usize>, e: &crate::history::Entry) {
+    if !crate::history::recycle(&e.path) {
+        crate::notify_always_info("Suppression impossible", &e.path);
+        return;
+    }
+    if let Some(i) = i {
+        crate::history::remove(i);
+    }
+    with(|u| {
+        u.thumbs.remove(&e.thumb);
+        u.history = crate::history::load();
+    });
 }
 
 /// Ouvre une entrée de l'historique dans la visionneuse intégrée (ou l'app de Windows si ce n'est pas une image).
@@ -919,6 +938,7 @@ impl Painter<'_> {
             self.stroke(r, R_CTRL, if hov { P().off } else { P().stroke }, 1.0);
         }
         match icon {
+            Some(ic) if label.is_empty() => self.center(ic, &self.f.icon, r, fg),
             Some(ic) => {
                 let iw = 16.0;
                 let tw = self.measure(label, &self.f.body_bold);
@@ -1579,7 +1599,7 @@ unsafe fn draw_history(
             "Presse-papiers seulement".to_string()
         };
         let tx = row.x + 94.0;
-        let tw = row.w - 94.0 - 250.0;
+        let tw = row.w - 94.0 - 290.0;
         p.left(&name, &p.f.body_bold, R::new(tx, row.y + 8.0, tw, 20.0), P().text);
         let mut sub = format!("{} · {}", kind_label(e), e.when);
         if !e.link.is_empty() {
@@ -1588,6 +1608,9 @@ unsafe fn draw_history(
         p.left(&sub, &p.f.small_line, R::new(tx, row.y + 28.0, tw, 18.0), if e.kind == "GIF" { P().accent } else { P().muted });
         let mut bx = row.x + row.w - 12.0;
         let by = row.y + (row.h - 32.0) / 2.0;
+        bx -= 32.0;
+        p.button(R::new(bx, by, 32.0, 32.0), "", Some(IC_DELETE), false, Act::HistDelete(i));
+        bx -= 8.0;
         if !e.link.is_empty() {
             bx -= 84.0;
             p.button(R::new(bx, by, 84.0, 32.0), "Lien", Some(IC_LINK), false, Act::HistCopy(i));
@@ -1796,6 +1819,18 @@ unsafe fn act(a: Act) {
             });
         }
         Act::ViewEdit => edit_in_viewer(hwnd, main),
+        Act::ViewDelete => {
+            if let Some(Some(e)) = with(|u| u.viewer.as_ref().map(|v| v.entry.clone())) {
+                let i = crate::history::load().iter().position(|x| x.when == e.when && x.path == e.path);
+                delete_entry(i, &e);
+                with(|u| u.viewer = None);
+            }
+        }
+        Act::HistDelete(i) => {
+            if let Some(e) = with(|u| u.history.get(i).cloned()).flatten() {
+                delete_entry(Some(i), &e);
+            }
+        }
         Act::ViewCopy => {
             if let Some(Some(img)) = with(|u| u.viewer.as_ref().map(|v| v.img.clone())) {
                 crate::output::copy_image(main, &img);
@@ -2332,49 +2367,113 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 }
 
 /// Mode `--shots <dossier>` : photographie chaque page de la fenêtre (pour les notes de version).
+/// Photo de la zone client de la fenêtre.
+unsafe fn snap_window(h: HWND) -> Option<crate::capture::Image> {
+    let mut rc: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut rc);
+    let mut pt = POINT { x: 0, y: 0 };
+    ClientToScreen(h, &mut pt);
+    let (cw, ch) = (rc.right, rc.bottom);
+    if cw <= 0 || ch <= 0 {
+        return None;
+    }
+    let screen = GetDC(null_mut());
+    let mem = CreateCompatibleDC(screen);
+    let bmp = CreateCompatibleBitmap(screen, cw, ch);
+    let old = SelectObject(mem, bmp);
+    BitBlt(mem, 0, 0, cw, ch, screen, pt.x, pt.y, SRCCOPY | CAPTUREBLT);
+    let mut bi = crate::capture::bitmap_info(cw, -ch);
+    let mut px = vec![0u8; (cw * ch * 4) as usize];
+    GetDIBits(mem, bmp, 0, ch as u32, px.as_mut_ptr() as _, &mut bi, DIB_RGB_COLORS);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(null_mut(), screen);
+    for p in px.chunks_mut(4) {
+        p[3] = 255;
+    }
+    Some(crate::capture::Image { x: 0, y: 0, w: cw, h: ch, px })
+}
+
+/// Mode `--shots <dossier>` : photographie chaque écran de l'app, en anglais et en français,
+/// en thème sombre et clair (README, notes de version, et repérage des textes coupés).
+/// Noms : `<écran>-<langue>-<thème>.png`, par exemple `home-en-dark.png`.
 pub fn shots(main: HWND, dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir);
-    let pages = [
-        (Page::Home, "accueil"),
-        (Page::Capture, "capture"),
-        (Page::Keys, "raccourcis"),
-        (Page::Upload, "envoi"),
-        (Page::About, "a-propos"),
-    ];
     unsafe {
-        for (page, name) in pages {
-            open(main, Some(page));
-            let Some(h) = with(|u| u.hwnd) else { return };
-            SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-            SetCursorPos(0, 0);
-            pump(100);
-            with(|u| u.hover = None);
-            InvalidateRect(h, null(), 0);
-            pump(600);
-            let mut rc: RECT = std::mem::zeroed();
-            GetClientRect(h, &mut rc);
-            let mut pt = POINT { x: 0, y: 0 };
-            ClientToScreen(h, &mut pt);
-            let (cw, ch) = (rc.right, rc.bottom);
-            let screen = GetDC(null_mut());
-            let mem = CreateCompatibleDC(screen);
-            let bmp = CreateCompatibleBitmap(screen, cw, ch);
-            let old = SelectObject(mem, bmp);
-            BitBlt(mem, 0, 0, cw, ch, screen, pt.x, pt.y, SRCCOPY | CAPTUREBLT);
-            let mut bi = crate::capture::bitmap_info(cw, -ch);
-            let mut px = vec![0u8; (cw * ch * 4) as usize];
-            GetDIBits(mem, bmp, 0, ch as u32, px.as_mut_ptr() as _, &mut bi, DIB_RGB_COLORS);
-            SelectObject(mem, old);
-            DeleteObject(bmp);
-            DeleteDC(mem);
-            ReleaseDC(null_mut(), screen);
-            for p in px.chunks_mut(4) {
-                p[3] = 255;
+        // Quelques entrées d'historique, faites à partir d'une vraie photo de l'accueil.
+        open(main, Some(Page::Home));
+        let Some(h) = with(|u| u.hwnd) else { return };
+        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetCursorPos(0, 0);
+        pump(700);
+        crate::history::clear();
+        if let Some(img) = snap_window(h) {
+            let sample = std::env::temp_dir().join("ScreenApp-samples");
+            let _ = std::fs::create_dir_all(&sample);
+            for (n, (kind, link)) in [("Zone", ""), ("Fenêtre", "https://files.catbox.moe/k3x9qa.png"), ("Écran", "https://gofile.io/d/Xa12Bc")].into_iter().enumerate() {
+                let path = sample.join(format!("Capture_2026-12-0{}_21-1{n}-04.png", 6 - n));
+                if let Some(png) = crate::output::encode_png(&img) {
+                    let _ = std::fs::write(&path, png);
+                }
+                crate::history::add(kind, &path.to_string_lossy(), link, Some(&img));
             }
-            let img = crate::capture::Image { x: 0, y: 0, w: cw, h: ch, px };
-            if let Some(png) = crate::output::encode_png(&img) {
-                let _ = std::fs::write(dir.join(format!("{name}.png")), png);
-                crate::log::line(&format!("Capture de page : {name} ({cw}x{ch})"));
+        }
+        crate::log::line("Capture de page : exemple de journal");
+        for lang in ["en", "fr"] {
+            for theme in ["dark", "light"] {
+                crate::i18n::apply(lang);
+                let mut c = config::get();
+                c.theme = theme.into();
+                config::set_current(c);
+                apply_theme();
+                let screens: [(&str, Page, u8); 9] = [
+                    ("home", Page::Home, 0),
+                    ("capture", Page::Capture, 0),
+                    ("shortcuts", Page::Keys, 0),
+                    ("upload", Page::Upload, 0),
+                    ("hosts", Page::Upload, 1),
+                    ("history", Page::History, 0),
+                    ("viewer", Page::History, 2),
+                    ("about", Page::About, 0),
+                    ("log", Page::About, 3),
+                ];
+                for (name, page, extra) in screens {
+                    open(main, Some(page));
+                    let Some(h) = with(|u| u.hwnd) else { return };
+                    with(|u| {
+                        u.page = page;
+                        u.menu = None;
+                        u.viewer = None;
+                        u.log = None;
+                        u.hover = None;
+                    });
+                    InvalidateRect(h, null(), 0);
+                    pump(250);
+                    match extra {
+                        1 => pick_dest(h, 0),
+                        2 => {
+                            if let Some(e) = crate::history::load().first().cloned() {
+                                open_viewer(&e);
+                            }
+                        }
+                        3 => {
+                            with(|u| u.log = Some((read_log(), 0)));
+                        }
+                        _ => {}
+                    }
+                    SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                    SetCursorPos(0, 0);
+                    with(|u| u.hover = None);
+                    InvalidateRect(h, null(), 0);
+                    pump(500);
+                    if let Some(img) = snap_window(h) {
+                        if let Some(png) = crate::output::encode_png(&img) {
+                            let _ = std::fs::write(dir.join(format!("{name}-{lang}-{theme}.png")), png);
+                            crate::log::line(&format!("Capture de page : {name}-{lang}-{theme} ({}x{})", img.w, img.h));
+                        }
+                    }
+                }
             }
         }
     }
