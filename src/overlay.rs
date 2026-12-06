@@ -124,6 +124,14 @@ struct State {
     anchor: Option<(i32, i32)>, // début de la zone en mode studio
     bar_at: (i32, i32, i32),    // origine x, y et largeur du moniteur de la barre
     dirty: RECT,                // zone touchée par le dernier dessin des éléments mobiles
+    view: Option<View>,         // visionneuse : image ouverte depuis l'historique
+}
+
+/// Visionneuse : l'image d'origine et sa place (réduite si besoin) sur l'écran.
+struct View {
+    orig: Image,
+    at: (i32, i32),
+    k: f32,
 }
 
 thread_local! {
@@ -144,12 +152,38 @@ fn inside(r: &RECT, p: (i32, i32)) -> bool {
 
 /// Affiche le sélecteur ; renvoie la zone choisie, annotations comprises.
 pub fn select_region(img: &Image, annotate: bool) -> Option<Image> {
-    select(img, annotate, false).0
+    select(img, annotate, false, None).0
+}
+
+/// Visionneuse et retouche : affiche `orig` sur le moniteur `mon` (coordonnées écran)
+/// avec les outils de dessin ; renvoie l'image modifiée (pleine résolution) si on valide.
+pub fn view_and_edit(orig: Image, mon: RECT) -> Option<Image> {
+    let (mw, mh) = (mon.right - mon.left, mon.bottom - mon.top);
+    let margin = 80;
+    let k = ((mw - 2 * margin) as f32 / orig.w as f32).min((mh - 2 * margin - 60) as f32 / orig.h as f32).min(1.0);
+    let (dw, dh) = (((orig.w as f32 * k) as i32).max(1), ((orig.h as f32 * k) as i32).max(1));
+    let at = ((mw - dw) / 2, (mh - 60 - dh) / 2);
+    // Fond graphite + image (réduite avec lissage si elle ne tient pas).
+    let mut px = vec![0u8; (mw * mh * 4) as usize];
+    for p in px.chunks_exact_mut(4) {
+        p.copy_from_slice(&[0x09, 0x0B, 0x0D, 255]);
+    }
+    unsafe {
+        let canvas = Surface::new(mw, mh, Some(&px));
+        let src = Surface::new(orig.w, orig.h, Some(&orig.px));
+        SetStretchBltMode(canvas.dc, HALFTONE);
+        StretchBlt(canvas.dc, at.0, at.1, dw, dh, src.dc, 0, 0, orig.w, orig.h, SRCCOPY);
+        GdiFlush();
+        let n = px.len();
+        px.copy_from_slice(std::slice::from_raw_parts(canvas.bits, n));
+    }
+    let img = Image { x: mon.left, y: mon.top, w: mw, h: mh, px };
+    select(&img, true, false, Some(View { orig, at, k })).0
 }
 
 /// Sélection seule (pour le GIF) : renvoie le rectangle en coordonnées écran.
 pub fn select_rect(img: &Image) -> Option<RECT> {
-    select(img, false, true).1.map(|r| RECT { left: r.left + img.x, top: r.top + img.y, right: r.right + img.x, bottom: r.bottom + img.y })
+    select(img, false, true, None).1.map(|r| RECT { left: r.left + img.x, top: r.top + img.y, right: r.right + img.x, bottom: r.bottom + img.y })
 }
 
 /// Couleur copiée avec la touche C pendant la sélection (0x00RRGGBB), le cas échéant.
@@ -161,7 +195,7 @@ thread_local! {
     static PICKED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-fn select(img: &Image, annotate: bool, rect_only: bool) -> (Option<Image>, Option<RECT>) {
+fn select(img: &Image, annotate: bool, rect_only: bool, view: Option<View>) -> (Option<Image>, Option<RECT>) {
     unsafe {
         let hinst = GetModuleHandleW(null());
         let class = wide("ScreenAppOverlay");
@@ -199,11 +233,12 @@ fn select(img: &Image, annotate: bool, rect_only: bool) -> (Option<Image>, Optio
             rect_only,
             out_rect: None,
             picked: None,
-            studio: !rect_only && crate::config::get().capture_toolbar,
+            studio: !rect_only && view.is_none() && crate::config::get().capture_toolbar,
             picking: true,
             anchor: None,
             bar_at: monitor_at(pt, img),
             dirty: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            view,
         };
         drop(dim);
         STATE.with(|s| *s.borrow_mut() = Some(state));
@@ -219,6 +254,11 @@ fn select(img: &Image, annotate: bool, rect_only: bool) -> (Option<Image>, Optio
         if !hwnd.is_null() {
             let dpi = GetDpiForWindow(hwnd);
             with(|st| st.scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 });
+            // Visionneuse : directement en retouche sur l'image.
+            let shown = with(|st| st.view.as_ref().map(|v| (v.at, ((v.orig.w as f32 * v.k) as i32).max(1), ((v.orig.h as f32 * v.k) as i32).max(1)))).flatten();
+            if let Some((at, dw, dh)) = shown {
+                begin_edit(RECT { left: at.0, top: at.1, right: at.0 + dw, bottom: at.1 + dh });
+            }
             if with(|st| st.studio).unwrap_or(false) {
                 begin_edit(RECT { left: 0, top: 0, right: img.w, bottom: img.h });
                 with(|st| {
@@ -374,6 +414,25 @@ unsafe fn rerender(e: &mut Edit) {
 
 unsafe fn validate(hwnd: HWND) {
     end_text(hwnd, true);
+    // Visionneuse : on redessine les annotations sur l'image d'origine, en pleine résolution.
+    let viewed = with(|st| {
+        let v = st.view.as_ref()?;
+        let Mode::Edit(e) = &st.mode else { return None };
+        if e.shapes.is_empty() {
+            return Some(None); // rien de modifié
+        }
+        let shapes: Vec<Shape> = e.shapes.iter().map(|s| s.mapped(v.at, v.k)).collect();
+        let out = Surface::new(v.orig.w, v.orig.h, None);
+        annotate::render(out.dc, out.bits, &v.orig.px, v.orig.w, v.orig.h, (0, 0), &shapes);
+        GdiFlush();
+        let px = std::slice::from_raw_parts(out.bits, v.orig.px.len()).to_vec();
+        Some(Some(Image { x: 0, y: 0, w: v.orig.w, h: v.orig.h, px }))
+    })
+    .flatten();
+    if let Some(r) = viewed {
+        finish(r);
+        return;
+    }
     let img = with(|st| match &mut st.mode {
         Mode::Edit(e) => {
             rerender(e);
@@ -894,7 +953,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_RBUTTONUP => {
             // Clic droit : en édition on revient à la sélection, sinon on annule.
-            let back = with(|st| matches!(st.mode, Mode::Edit(_)) && !st.studio).unwrap_or(false);
+            let back = with(|st| matches!(st.mode, Mode::Edit(_)) && !st.studio && st.view.is_none()).unwrap_or(false);
             if back {
                 end_text(hwnd, false);
                 with(|st| st.mode = Mode::Select { anchor: None });

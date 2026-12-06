@@ -44,6 +44,24 @@ pub enum Shape {
 }
 
 impl Shape {
+    /// Même forme dans un autre repère : p' = (p - o) / k (épaisseurs mises à l'échelle).
+    pub fn mapped(&self, o: (i32, i32), k: f32) -> Shape {
+        let m = |p: (i32, i32)| (((p.0 - o.0) as f32 / k).round() as i32, ((p.1 - o.1) as f32 / k).round() as i32);
+        let sz = |v: i32| ((v as f32 / k).round() as i32).max(1);
+        match self {
+            Shape::Rect { a, b, color, size } => Shape::Rect { a: m(*a), b: m(*b), color: *color, size: sz(*size) },
+            Shape::Arrow { a, b, color, size } => Shape::Arrow { a: m(*a), b: m(*b), color: *color, size: sz(*size) },
+            Shape::Pen { pts, color, size } => Shape::Pen {
+                pts: pts.iter().map(|p| { let q = m((p.x, p.y)); POINT { x: q.0, y: q.1 } }).collect(),
+                color: *color,
+                size: sz(*size),
+            },
+            Shape::Text { at, text, color, height } => Shape::Text { at: m(*at), text: text.clone(), color: *color, height: sz(*height) },
+            Shape::Highlight { a, b, color } => Shape::Highlight { a: m(*a), b: m(*b), color: *color },
+            Shape::Blur { a, b, block } => Shape::Blur { a: m(*a), b: m(*b), block: sz(*block) },
+        }
+    }
+
     pub fn start(tool: Tool, p: (i32, i32), color: u32, size: i32) -> Option<Shape> {
         Some(match tool {
             Tool::Rect => Shape::Rect { a: p, b: p, color, size },

@@ -1095,12 +1095,14 @@ unsafe fn draw_history(
         p.card(row);
         // Miniature (ou type du contenu s'il n'y en a pas).
         let th = R::new(row.x + 8.0, row.y + 6.0, 72.0, row.h - 12.0);
+        let exists = !e.path.is_empty() && std::path::Path::new(&e.path).exists();
+        let th_hov = exists && p.hit(th, Act::HistOpen(i));
         p.fill(th, 4.0, FIELD);
         match thumbs.get(&e.thumb).and_then(|t| t.as_ref()) {
             Some((w, h, px)) => p.image(th.inset(1.0, 1.0), *w, *h, px),
             None => p.center(&e.kind.to_uppercase(), &p.f.label, th, SUBTLE),
         }
-        p.stroke(th, 4.0, STROKE, 1.0);
+        p.stroke(th, 4.0, if th_hov { ACCENT } else { STROKE }, 1.0);
         let name = if !e.path.is_empty() {
             std::path::Path::new(&e.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| e.path.clone())
         } else if !e.link.is_empty() {
@@ -1118,7 +1120,6 @@ unsafe fn draw_history(
         p.left(&sub, &p.f.small_line, R::new(tx, row.y + 28.0, tw, 18.0), if e.kind == "GIF" { ACCENT } else { MUTED });
         let mut bx = row.x + row.w - 12.0;
         let by = row.y + (row.h - 32.0) / 2.0;
-        let exists = !e.path.is_empty() && std::path::Path::new(&e.path).exists();
         if !e.link.is_empty() {
             bx -= 84.0;
             p.button(R::new(bx, by, 84.0, 32.0), "Lien", Some(IC_LINK), false, Act::HistCopy(i));
@@ -1281,7 +1282,7 @@ unsafe fn act(a: Act) {
         }
         Act::HistOpen(i) => {
             if let Some(e) = with(|u| u.history.get(i).cloned()).flatten() {
-                crate::open_url(&e.path);
+                open_in_viewer(hwnd, main, &e);
             }
         }
         Act::HistFolder(i) => {
@@ -1343,7 +1344,7 @@ unsafe fn act(a: Act) {
                 crate::upload::remove_custom(&name);
                 let gone = Dest::Custom(name);
                 config::update(|c| {
-                    for (d, def) in [(&mut c.image_dest, Dest::Catbox), (&mut c.file_dest, Dest::Catbox), (&mut c.text_dest, Dest::Dpaste)] {
+                    for (d, def) in [(&mut c.image_dest, Dest::Catbox), (&mut c.file_dest, Dest::Gofile), (&mut c.text_dest, Dest::Dpaste)] {
                         if *d == gone {
                             *d = def;
                         }
@@ -1373,6 +1374,44 @@ unsafe fn act(a: Act) {
             PostMessageW(main, WM_COMMAND, crate::CMD_QUIT, 0);
         }
     }
+    redraw();
+}
+
+/// Visionneuse intégrée : affiche la capture, permet de la retoucher, enregistre par-dessus.
+/// Les GIF animés et les fichiers illisibles s'ouvrent avec l'application de Windows.
+unsafe fn open_in_viewer(hwnd: HWND, main: HWND, e: &crate::history::Entry) {
+    let path = std::path::Path::new(&e.path);
+    let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let format = match ext.as_str() {
+        "png" => Some(Format::Png),
+        "jpg" | "jpeg" => Some(Format::Jpg),
+        "bmp" => Some(Format::Bmp),
+        _ => None,
+    };
+    let img = if format.is_some() { crate::output::load_image(path) } else { None };
+    let (Some(format), Some(img)) = (format, img) else {
+        crate::open_url(&e.path);
+        return;
+    };
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
+    if let Some(edited) = crate::overlay::view_and_edit(img, mi.rcMonitor) {
+        let q = config::get().jpeg_quality;
+        match crate::output::encode(&edited, format, q).map(|d| std::fs::write(path, d)) {
+            Some(Ok(())) => {
+                crate::output::copy_image(main, &edited);
+                if !e.thumb.is_empty() {
+                    crate::history::refresh_thumb(&e.thumb, &edited);
+                    with(|u| u.thumbs.remove(&e.thumb));
+                }
+                crate::notify_always_info("Capture modifiée", "Enregistrée et copiée dans le presse-papiers.");
+            }
+            _ => crate::notify_always_info("Enregistrement impossible", &e.path),
+        }
+    }
+    SetForegroundWindow(hwnd);
     redraw();
 }
 

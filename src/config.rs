@@ -72,7 +72,7 @@ impl Default for Config {
             hk_window: Hotkey { mods: MOD_ALT, vk: VK_SNAPSHOT as u32 },
             image_dest: Dest::Catbox,
             auto_upload: false,
-            file_dest: Dest::Catbox,
+            file_dest: Dest::Gofile,
             text_dest: Dest::Dpaste,
             imgur_id: String::new(),
             welcome_done: false,
@@ -139,7 +139,8 @@ impl Config {
                 }
                 "image_dest" => c.image_dest = Dest::from_key(v),
                 "auto_upload" => c.auto_upload = v == "1",
-                "file_dest" => c.file_dest = Dest::from_key(v),
+                // Catbox renomme les fichiers : on passe à Gofile, qui garde le nom.
+                "file_dest" => c.file_dest = if v == "catbox" { Dest::Gofile } else { Dest::from_key(v) },
                 // paste.rs refuse désormais les envois : on passe à dpaste.com.
                 "text_dest" => c.text_dest = if v == "pasters" { Dest::Dpaste } else { Dest::from_key(v) },
                 "imgur_client_id" => c.imgur_id = v.to_string(),

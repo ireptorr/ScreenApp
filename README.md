@@ -57,7 +57,7 @@ Monter la version (Cargo.toml, res/screenapp.rc, res/screenapp.manifest, install
 
 ### Clic droit sur un fichier dans l'Explorateur
 
-« Envoyer avec ScreenApp » envoie le fichier vers la destination habituelle ou un hébergeur précis, et copie le lien. Sous Windows 11 : « Afficher plus d'options ».
+« Envoyer avec ScreenApp » envoie le fichier vers la destination choisie dans l'app pour son type (image, texte ou fichier), et copie le lien. Sous Windows 11 : « Afficher plus d'options ».
 
 ### Envoyer vers… (clic droit sur l'icône)
 

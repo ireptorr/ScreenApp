@@ -24,6 +24,7 @@ pub enum Dest {
     Litterbox,
     PasteRs,
     Dpaste,
+    Gofile,
     Custom(String),
 }
 
@@ -36,6 +37,7 @@ impl Dest {
             Dest::Litterbox => "litterbox".into(),
             Dest::PasteRs => "pasters".into(),
             Dest::Dpaste => "dpaste".into(),
+            Dest::Gofile => "gofile".into(),
             Dest::Custom(n) => format!("custom:{n}"),
         }
     }
@@ -46,6 +48,7 @@ impl Dest {
             "litterbox" => Dest::Litterbox,
             "pasters" => Dest::PasteRs,
             "dpaste" => Dest::Dpaste,
+            "gofile" => Dest::Gofile,
             _ => match k.strip_prefix("custom:") {
                 Some(n) => Dest::Custom(n.to_string()),
                 None => Dest::None,
@@ -60,6 +63,7 @@ impl Dest {
             Dest::Litterbox => "Litterbox (72 h)".into(),
             Dest::PasteRs => "paste.rs".into(),
             Dest::Dpaste => "dpaste.com".into(),
+            Dest::Gofile => "Gofile (garde le nom)".into(),
             Dest::Custom(n) => n.clone(),
         }
     }
@@ -67,7 +71,7 @@ impl Dest {
     pub fn builtins(kind: Kind) -> Vec<Dest> {
         match kind {
             Kind::Image => vec![Dest::None, Dest::Catbox, Dest::Litterbox, Dest::Imgur],
-            Kind::File => vec![Dest::Catbox, Dest::Litterbox],
+            Kind::File => vec![Dest::Gofile, Dest::Catbox, Dest::Litterbox],
             Kind::Text => vec![Dest::Dpaste, Dest::PasteRs, Dest::Catbox],
         }
     }
@@ -110,6 +114,16 @@ fn parse_url(url: &str) -> Result<Url<'_>, String> {
     Ok(Url { secure, host, port, path })
 }
 
+thread_local! {
+    /// Suivi d'envoi du fil courant : appelé avec (octets envoyés, total).
+    static PROGRESS: std::cell::RefCell<Option<Box<dyn Fn(u64, u64)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Active le suivi de progression pour les requêtes de ce fil.
+pub fn set_progress(f: Option<Box<dyn Fn(u64, u64)>>) {
+    PROGRESS.with(|p| *p.borrow_mut() = f);
+}
+
 /// Requête HTTP(S) ; renvoie (code, corps). Les redirections sont suivies.
 pub fn request(method: &str, url: &str, headers: &str, body: &[u8]) -> Result<(u32, Vec<u8>), String> {
     let u = parse_url(url)?;
@@ -142,16 +156,44 @@ pub fn request(method: &str, url: &str, headers: &str, body: &[u8]) -> Result<(u
             return Err("requête impossible".into());
         }
         let h = wide(headers);
-        let ok = WinHttpSendRequest(
-            req.0,
-            if headers.is_empty() { null() } else { h.as_ptr() },
-            if headers.is_empty() { 0 } else { u32::MAX },
-            body.as_ptr() as _,
-            body.len() as u32,
-            body.len() as u32,
-            0,
-        ) != 0
-            && WinHttpReceiveResponse(req.0, null_mut()) != 0;
+        let tracked = body.len() > 256 * 1024 && PROGRESS.with(|p| p.borrow().is_some());
+        let ok = if tracked {
+            // Gros fichier : envoi par morceaux pour suivre la progression.
+            let mut ok = WinHttpSendRequest(
+                req.0,
+                if headers.is_empty() { null() } else { h.as_ptr() },
+                if headers.is_empty() { 0 } else { u32::MAX },
+                null(),
+                0,
+                body.len() as u32,
+                0,
+            ) != 0;
+            let total = body.len() as u64;
+            let mut sent = 0usize;
+            while ok && sent < body.len() {
+                let n = (body.len() - sent).min(64 * 1024);
+                let mut written = 0u32;
+                ok = WinHttpWriteData(req.0, body[sent..].as_ptr() as _, n as u32, &mut written) != 0 && written > 0;
+                sent += written as usize;
+                PROGRESS.with(|p| {
+                    if let Some(f) = p.borrow().as_ref() {
+                        f(sent as u64, total);
+                    }
+                });
+            }
+            ok && WinHttpReceiveResponse(req.0, null_mut()) != 0
+        } else {
+            WinHttpSendRequest(
+                req.0,
+                if headers.is_empty() { null() } else { h.as_ptr() },
+                if headers.is_empty() { 0 } else { u32::MAX },
+                body.as_ptr() as _,
+                body.len() as u32,
+                body.len() as u32,
+                0,
+            ) != 0
+                && WinHttpReceiveResponse(req.0, null_mut()) != 0
+        };
         if !ok {
             return Err(format!("pas de réponse de {} (connexion internet ?)", u.host));
         }
@@ -269,6 +311,17 @@ pub fn send(dest: &Dest, kind: Kind, file_name: &str, data: &[u8], imgur_id: &st
         Dest::PasteRs => {
             let (st, body) = request("POST", "https://paste.rs/", "Content-Type: text/plain; charset=utf-8\r\n", data)?;
             ok_link(st, body, "paste.rs")
+        }
+        Dest::Gofile => {
+            // Gofile garde le nom d'origine du fichier, sans compte ni limite de taille.
+            let (h, b) = multipart(&[], Some(("file", file_name, data)));
+            let (st, body) = request("POST", "https://upload.gofile.io/uploadfile", &h, &b)?;
+            let text = String::from_utf8_lossy(&body);
+            let link = json::parse(&text).and_then(|j| j.path("data.downloadPage").and_then(|l| l.str().map(String::from)));
+            match link {
+                Some(l) if (200..300).contains(&st) => Ok(l),
+                _ => Err(format!("Gofile a refusé l'envoi (code {st}).")),
+            }
         }
         Dest::Dpaste => {
             // API publique de dpaste.com, sans compte : formulaire, réponse = lien. Gardé 30 jours.

@@ -1,8 +1,7 @@
-//! Clic droit sur un fichier dans l'Explorateur : « Envoyer avec ScreenApp » et un
-//! sous-menu par hébergeur (HKCU\Software\Classes\*\shell, sans droits admin).
+//! Clic droit sur un fichier dans l'Explorateur : « Envoyer avec ScreenApp »
+//! (HKCU\Software\Classes\*\shell, sans droits admin).
 //! Sous Windows 11, il apparaît dans « Afficher plus d'options » (Maj + clic droit).
 
-use crate::upload::{self, Dest, Kind};
 use crate::util::wide;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
@@ -28,37 +27,15 @@ unsafe fn set(path: &str, name: Option<&str>, value: &str) {
     RegCloseKey(key);
 }
 
-/// Destinations proposées dans le sous-menu.
-fn entries(imgur: bool) -> Vec<Dest> {
-    let mut v = vec![Dest::Catbox, Dest::Litterbox];
-    if imgur {
-        v.push(Dest::Imgur);
-    }
-    v.push(Dest::Dpaste);
-    for c in upload::customs() {
-        if c.kinds.iter().any(|k| matches!(k, Kind::File | Kind::Image)) {
-            v.push(Dest::Custom(c.name.clone()));
-        }
-    }
-    v
-}
-
-/// (Ré)écrit le menu ; appelé au démarrage et quand les hébergeurs changent.
+/// (Ré)écrit l'entrée ; appelé au démarrage et quand les réglages changent.
+/// Une seule ligne : le fichier part vers la destination choisie dans l'app pour son type.
 pub fn install() {
-    let c = crate::config::get();
     let exe = exe();
     unsafe {
         RegDeleteTreeW(HKEY_CURRENT_USER, wide(ROOT).as_ptr());
-        set(ROOT, Some("MUIVerb"), "Envoyer avec ScreenApp");
+        set(ROOT, None, "Envoyer avec ScreenApp");
         set(ROOT, Some("Icon"), &format!("\"{exe}\",0"));
-        set(ROOT, Some("SubCommands"), "");
-        let items = std::iter::once(("default".to_string(), "Destination habituelle".to_string()))
-            .chain(entries(!c.imgur_id.trim().is_empty()).into_iter().map(|d| (d.key(), d.name())));
-        for (i, (key, name)) in items.enumerate() {
-            let sub = format!("{ROOT}\\shell\\{i:02}");
-            set(&sub, Some("MUIVerb"), &name);
-            set(&format!("{sub}\\command"), None, &format!("\"{exe}\" --upload \"{key}\" \"%1\""));
-        }
+        set(&format!("{ROOT}\\command"), None, &format!("\"{exe}\" --upload \"default\" \"%1\""));
     }
 }
 

@@ -82,7 +82,6 @@ fn cfg() -> Config {
 /// Appelé après chaque changement de réglages.
 pub fn on_config_changed() {
     unsafe { refresh_tip(MAIN.load(Relaxed) as HWND) };
-    shellmenu::install();
     ui::refresh();
 }
 
@@ -324,6 +323,68 @@ unsafe fn refresh_tip(hwnd: HWND) {
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+const WM_UPLOAD_PROGRESS: u32 = WM_APP + 8;
+
+thread_local! {
+    static UPLOAD_NAME: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+thread_local! {
+    static PROGRESS_ICON: std::cell::Cell<HICON> = const { std::cell::Cell::new(null_mut()) };
+}
+
+/// Icône de la zone de notification avec une barre de progression ambre (None = icône normale).
+unsafe fn tray_progress(hwnd: HWND, pct: Option<u32>, name: &str) {
+    use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC, SelectObject, DIB_RGB_COLORS};
+    let mut nid = tray_data(hwnd);
+    nid.uFlags = NIF_ICON | NIF_TIP;
+    let (w, h) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+    let base = LoadImageW(GetModuleHandleW(null()), 1 as _, IMAGE_ICON, w, h, 0) as HICON;
+    let old = PROGRESS_ICON.with(|c| c.replace(null_mut()));
+    match pct {
+        None => {
+            nid.hIcon = base;
+            update_tip(&mut nid);
+        }
+        Some(p) => {
+            // Icône de l'app, puis une barre en bas : piste sombre, remplissage ambre.
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bi = capture::bitmap_info(w, -h);
+            let mut bits: *mut core::ffi::c_void = null_mut();
+            let color = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            let mask = CreateBitmap(w, h, 1, 1, null());
+            ReleaseDC(null_mut(), screen);
+            let o = SelectObject(dc, color);
+            DrawIconEx(dc, 0, 0, base, w, h, 0, null_mut(), DI_NORMAL);
+            GdiFlush();
+            let px = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+            let bar_h = (h / 4).max(3);
+            let fill = (w * p as i32 / 100).clamp(1, w);
+            for y in h - bar_h..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    let c: [u8; 4] = if x < fill { [0x42, 0xA9, 0xFC, 255] } else { [0x14, 0x17, 0x19, 255] };
+                    px[i..i + 4].copy_from_slice(&c);
+                }
+            }
+            SelectObject(dc, o);
+            DeleteDC(dc);
+            let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+            nid.hIcon = CreateIconIndirect(&info);
+            DeleteObject(color);
+            DeleteObject(mask);
+            DestroyIcon(base);
+            PROGRESS_ICON.with(|c| c.set(nid.hIcon));
+            copy_wide(&mut nid.szTip, &format!("ScreenApp\nEnvoi en cours : {p} %\n{name}"));
+        }
+    }
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+    if !old.is_null() {
+        DestroyIcon(old);
+    }
+}
+
 unsafe fn remove_tray_icon(hwnd: HWND) {
     let nid = tray_data(hwnd);
     Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -531,8 +592,19 @@ fn start_upload(hwnd: HWND, dest: Dest, kind: Kind, name: String, data: Vec<u8>,
     let h = hwnd as isize;
     let imgur = cfg().imgur_id;
     log::line(&format!("Envoi de {name} vers {}", dest.name()));
+    UPLOAD_NAME.with(|n| *n.borrow_mut() = format!("{name} → {}", dest.name()));
     std::thread::spawn(move || {
+        // Progression (gros fichiers) : un message à chaque pourcent gagné.
+        let last = std::cell::Cell::new(u32::MAX);
+        upload::set_progress(Some(Box::new(move |sent, total| {
+            let pct = (sent * 100 / total.max(1)) as u32;
+            if pct != last.get() {
+                last.set(pct);
+                unsafe { PostMessageW(h as HWND, WM_UPLOAD_PROGRESS, pct as usize, 0) };
+            }
+        })));
         let result = upload::send(&dest, kind, &name, &data, &imgur);
+        upload::set_progress(None);
         let boxed = Box::into_raw(Box::new(UploadDone { result, test, name }));
         unsafe {
             if PostMessageW(h as HWND, WM_UPLOAD_DONE, 0, boxed as LPARAM) == 0 {
@@ -850,8 +922,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             ui::refresh();
             0
         }
+        WM_UPLOAD_PROGRESS => {
+            let name = UPLOAD_NAME.with(|n| n.borrow().clone());
+            tray_progress(hwnd, Some(wp as u32), &name);
+            0
+        }
         WM_UPLOAD_DONE => {
             let done = *Box::from_raw(lp as *mut UploadDone);
+            if !PROGRESS_ICON.with(|c| c.get()).is_null() {
+                tray_progress(hwnd, None, "");
+            }
             match &done.result {
                 Ok(link) => {
                     log::line(&format!("Envoi réussi : {link}"));

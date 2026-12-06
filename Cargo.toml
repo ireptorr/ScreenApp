@@ -1,6 +1,6 @@
 [package]
 name = "screenapp"
-version = "0.6.2"
+version = "0.7.0"
 edition = "2021"
 description = "Outil de capture d'écran ultra léger pour Windows"
 build = "build.rs"
@@ -27,6 +27,8 @@ features = [
   "Win32_Graphics_Direct2D",
   "Win32_Graphics_Direct2D_Common",
   "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Imaging",
+  "Win32_System_Com",
 ]
 
 [dependencies.windows-sys]

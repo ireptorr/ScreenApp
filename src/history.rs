@@ -66,6 +66,13 @@ pub fn add(kind: &str, path: &str, link: &str, img: Option<&crate::capture::Imag
 }
 
 /// Réduit l'image (moyenne par blocs) et l'enregistre ; renvoie le nom du fichier.
+/// Après une retouche : remplace la miniature existante.
+pub fn refresh_thumb(name: &str, img: &crate::capture::Image) {
+    if let Some(new) = make_thumb(img) {
+        let _ = std::fs::rename(thumbs_dir().join(&new), thumbs_dir().join(name));
+    }
+}
+
 fn make_thumb(img: &crate::capture::Image) -> Option<String> {
     if img.w <= 0 || img.h <= 0 {
         return None;

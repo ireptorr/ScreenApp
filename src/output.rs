@@ -249,3 +249,42 @@ pub fn copy_file(owner: HWND, path: &std::path::Path) -> bool {
         ok
     }
 }
+
+/// Ouvre n'importe quelle image (PNG, JPG, BMP, GIF, WebP…) via WIC, en BGRA opaque.
+pub fn load_image(path: &std::path::Path) -> Option<Image> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::*;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let w = crate::util::wide(&path.to_string_lossy());
+        let dec = f
+            .CreateDecoderFromFilename(PCWSTR(w.as_ptr()), None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand)
+            .ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let conv = f.CreateFormatConverter().ok()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let (mut iw, mut ih) = (0u32, 0u32);
+        conv.GetSize(&mut iw, &mut ih).ok()?;
+        let mut px = vec![0u8; (iw * ih * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), iw * 4, &mut px).ok()?;
+        // Transparence éventuelle posée sur du blanc.
+        for p in px.chunks_exact_mut(4) {
+            let a = p[3] as u32;
+            if a < 255 {
+                for c in &mut p[..3] {
+                    *c = ((*c as u32 * a + 255 * (255 - a)) / 255) as u8;
+                }
+                p[3] = 255;
+            }
+        }
+        Some(Image { x: 0, y: 0, w: iw as i32, h: ih as i32, px })
+    }
+}
+
+/// Copie une image (avec sa version PNG) dans le presse-papiers.
+pub fn copy_image(owner: HWND, img: &Image) -> bool {
+    let png = encode_png(img);
+    copy_to_clipboard(owner, img, png.as_deref())
+}
