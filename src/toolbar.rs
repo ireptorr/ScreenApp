@@ -120,7 +120,7 @@ pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
     let s = |v: f32| (v * scale).round() as i32;
     const BG: u32 = 0x00262626;
     const FG: u32 = 0x00F0F0F0;
-    const ACCENT: u32 = 0x00EB6325;
+    const ACCENT: u32 = 0x00F65C8B;
 
     let bg = CreateSolidBrush(BG);
     let pen = CreatePen(PS_SOLID, 1, 0x00505050);

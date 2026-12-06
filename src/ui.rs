@@ -1,0 +1,1100 @@
+//! Fenêtre principale de ScreenApp : thème sombre, menu latéral, dessin Direct2D.
+//!
+//! Interface "immédiate" : à chaque dessin on recalcule la mise en page et on
+//! note les zones cliquables. Rien n'existe tant que la fenêtre est fermée :
+//! Direct2D et ses ressources sont libérés à la fermeture (l'app reste dans
+//! la zone de notification).
+
+use crate::config::{self, Upload};
+use crate::util::wide;
+use std::cell::RefCell;
+use std::ptr::{null, null_mut};
+use windows::core::PCWSTR;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+// ---------- Direction artistique ----------
+
+const fn rgb(hex: u32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: ((hex >> 16) & 0xFF) as f32 / 255.0,
+        g: ((hex >> 8) & 0xFF) as f32 / 255.0,
+        b: (hex & 0xFF) as f32 / 255.0,
+        a: 1.0,
+    }
+}
+const BG: D2D1_COLOR_F = rgb(0x0E1016);
+const SIDEBAR: D2D1_COLOR_F = rgb(0x13151D);
+const CARD: D2D1_COLOR_F = rgb(0x181B25);
+const CARD_HOVER: D2D1_COLOR_F = rgb(0x1F2330);
+const STROKE: D2D1_COLOR_F = rgb(0x262A38);
+const TEXT: D2D1_COLOR_F = rgb(0xECEEF5);
+const MUTED: D2D1_COLOR_F = rgb(0x8B91A5);
+const ACCENT_A: D2D1_COLOR_F = rgb(0x8B5CF6); // violet
+const ACCENT_B: D2D1_COLOR_F = rgb(0x3B82F6); // bleu
+const ACCENT_C: D2D1_COLOR_F = rgb(0x22D3EE); // cyan
+const OFF: D2D1_COLOR_F = rgb(0x2A2F3D);
+const GOOD: D2D1_COLOR_F = rgb(0x34D399);
+const BG_COLORREF: u32 = 0x00160E0E; // BG en COLORREF (0x00BBGGRR) pour la barre de titre
+const FIELD_COLORREF: u32 = 0x00251B18;
+const TEXT_COLORREF: u32 = 0x00F5EEEC;
+
+const WIN_W: f32 = 900.0;
+const WIN_H: f32 = 600.0;
+const SIDE_W: f32 = 228.0;
+
+// Glyphes des polices d'icônes Windows (Segoe Fluent Icons / Segoe MDL2 Assets).
+const IC_HOME: &str = "\u{E80F}";
+const IC_CROP: &str = "\u{E7A8}";
+const IC_FULL: &str = "\u{E740}";
+const IC_FOLDER: &str = "\u{E8B7}";
+const IC_KEYBOARD: &str = "\u{E765}";
+const IC_UPLOAD: &str = "\u{E898}";
+const IC_INFO: &str = "\u{E946}";
+const IC_CAMERA: &str = "\u{E722}";
+const IC_LINK: &str = "\u{E71B}";
+const IC_PASTE: &str = "\u{E77F}";
+const IC_VIDEO: &str = "\u{E714}";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Page {
+    Home,
+    Capture,
+    Keys,
+    Upload,
+    About,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Act {
+    Nav(Page),
+    WelcomeDone,
+    CaptureRegion,
+    CaptureFull,
+    OpenFolder,
+    ToggleSave,
+    ChangeFolder,
+    ToggleAnnotate,
+    ToggleNotify,
+    ToggleAutostart,
+    ToggleSnip,
+    Record(u8),
+    ResetKeys,
+    SetUpload(Upload),
+    ImgurHelp,
+    SendFile(bool),
+    SendText,
+    GitHub,
+    OpenLog,
+    Quit,
+}
+
+#[derive(Clone, Copy)]
+struct R {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl R {
+    fn new(x: f32, y: f32, w: f32, h: f32) -> R {
+        R { x, y, w, h }
+    }
+    fn d2d(&self) -> D2D_RECT_F {
+        D2D_RECT_F { left: self.x, top: self.y, right: self.x + self.w, bottom: self.y + self.h }
+    }
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+    fn inset(&self, dx: f32, dy: f32) -> R {
+        R::new(self.x + dx, self.y + dy, self.w - 2.0 * dx, self.h - 2.0 * dy)
+    }
+}
+
+struct Fonts {
+    title: IDWriteTextFormat,
+    h2: IDWriteTextFormat,
+    body: IDWriteTextFormat,
+    body_bold: IDWriteTextFormat,
+    small: IDWriteTextFormat,
+    icon: IDWriteTextFormat,
+    icon_big: IDWriteTextFormat,
+    brand: IDWriteTextFormat,
+}
+
+struct Ui {
+    hwnd: HWND,
+    main: HWND,
+    factory: ID2D1Factory,
+    _dwrite: IDWriteFactory,
+    fonts: Fonts,
+    rt: Option<ID2D1HwndRenderTarget>,
+    dpi: f32,
+    page: Page,
+    hover: Option<Act>,
+    hits: Vec<(R, Act)>,
+    recording: Option<u8>,
+    edit: HWND,
+    edit_font: HFONT,
+    edit_brush: HBRUSH,
+    edit_rect: Option<R>,
+}
+
+thread_local! {
+    static UI: RefCell<Option<Ui>> = const { RefCell::new(None) };
+}
+
+fn with<T>(f: impl FnOnce(&mut Ui) -> T) -> Option<T> {
+    UI.with(|u| u.try_borrow_mut().ok().and_then(|mut u| u.as_mut().map(f)))
+}
+
+fn w(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+// ---------- Ouverture / fermeture ----------
+
+/// Ouvre la fenêtre (ou la ramène devant si elle est déjà ouverte).
+pub fn open(main: HWND, page: Option<Page>) {
+    if let Some(h) = with(|u| u.hwnd) {
+        unsafe {
+            if let Some(p) = page {
+                with(|u| u.page = p);
+            }
+            ShowWindow(h, SW_RESTORE);
+            SetForegroundWindow(h);
+            InvalidateRect(h, null(), 0);
+        }
+        return;
+    }
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        let class = wide("ScreenAppWindow");
+        let icon = LoadImageW(hinst, 1 as _, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE) as HICON;
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinst,
+            hIcon: icon,
+            hIconSm: LoadImageW(hinst, 1 as _, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0) as HICON,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassExW(&wc);
+
+        let Ok(factory) = D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) else {
+            crate::log::line("UI : Direct2D indisponible");
+            return;
+        };
+        let Ok(dwrite) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else {
+            crate::log::line("UI : DirectWrite indisponible");
+            return;
+        };
+        let Some(fonts) = make_fonts(&dwrite) else {
+            crate::log::line("UI : polices indisponibles");
+            return;
+        };
+
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            wide("ScreenApp").as_ptr(),
+            style,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            100,
+            100,
+            null_mut(),
+            null_mut(),
+            hinst,
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        // Barre de titre sombre, assortie au fond (Windows 10 20H1+ / 11).
+        let dark: i32 = 1;
+        DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as _, 4);
+        DwmSetWindowAttribute(hwnd, 35, &BG_COLORREF as *const u32 as _, 4);
+
+        let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+        let welcome = !config::get().welcome_done;
+        UI.with(|u| {
+            *u.borrow_mut() = Some(Ui {
+                hwnd,
+                main,
+                factory,
+                _dwrite: dwrite,
+                fonts,
+                rt: None,
+                dpi,
+                page: page.unwrap_or(Page::Home),
+                hover: None,
+                hits: Vec::new(),
+                recording: None,
+                edit: null_mut(),
+                edit_font: null_mut(),
+                edit_brush: CreateSolidBrush(FIELD_COLORREF),
+                edit_rect: None,
+            })
+        });
+        let _ = welcome;
+        size_window(hwnd, dpi, true);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        sync_edit();
+    }
+}
+
+unsafe fn size_window(hwnd: HWND, dpi: f32, center: bool) {
+    let s = dpi / 96.0;
+    let mut r = RECT { left: 0, top: 0, right: (WIN_W * s) as i32, bottom: (WIN_H * s) as i32 };
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi as u32);
+    let (ww, wh) = (r.right - r.left, r.bottom - r.top);
+    if center {
+        let mut wa = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as _, 0);
+        let x = wa.left + ((wa.right - wa.left) - ww) / 2;
+        let y = wa.top + ((wa.bottom - wa.top) - wh) / 2;
+        SetWindowPos(hwnd, null_mut(), x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+        SetWindowPos(hwnd, null_mut(), 0, 0, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+    }
+}
+
+unsafe fn make_fonts(dw: &IDWriteFactory) -> Option<Fonts> {
+    let ui = PCWSTR(wide("Segoe UI").leak().as_ptr());
+    let loc = PCWSTR(wide("fr-fr").leak().as_ptr());
+    // Segoe Fluent Icons (Windows 11), sinon Segoe MDL2 Assets (Windows 10).
+    let mut coll = None;
+    let _ = dw.GetSystemFontCollection(&mut coll, false);
+    let mut icon_name = "Segoe MDL2 Assets";
+    if let Some(c) = &coll {
+        let mut idx = 0u32;
+        let mut exists = windows::Win32::Foundation::BOOL(0);
+        let name = wide("Segoe Fluent Icons");
+        if c.FindFamilyName(PCWSTR(name.as_ptr()), &mut idx, &mut exists).is_ok() && exists.as_bool() {
+            icon_name = "Segoe Fluent Icons";
+        }
+    }
+    let icon = PCWSTR(wide(icon_name).leak().as_ptr());
+    let mk = |fam: PCWSTR, weight: DWRITE_FONT_WEIGHT, size: f32| -> Option<IDWriteTextFormat> {
+        let f = dw.CreateTextFormat(fam, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, loc).ok()?;
+        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        Some(f)
+    };
+    Some(Fonts {
+        title: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 26.0)?,
+        h2: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0)?,
+        body: mk(ui, DWRITE_FONT_WEIGHT_NORMAL, 13.5)?,
+        body_bold: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5)?,
+        small: mk(ui, DWRITE_FONT_WEIGHT_NORMAL, 12.0)?,
+        icon: mk(icon, DWRITE_FONT_WEIGHT_NORMAL, 16.0)?,
+        icon_big: mk(icon, DWRITE_FONT_WEIGHT_NORMAL, 26.0)?,
+        brand: mk(ui, DWRITE_FONT_WEIGHT_BOLD, 18.0)?,
+    })
+}
+
+/// Libère tout à la fermeture : l'app retombe à quelques Mo.
+unsafe fn destroy(hwnd: HWND) {
+    crate::hotkeys::record_to(null_mut());
+    let ui = UI.with(|u| u.borrow_mut().take());
+    if let Some(ui) = ui {
+        if !ui.edit_font.is_null() {
+            DeleteObject(ui.edit_font);
+        }
+        DeleteObject(ui.edit_brush);
+    }
+    let _ = hwnd;
+    if !config::get().tray_hint_shown {
+        config::update(|c| c.tray_hint_shown = true);
+        crate::notify_always_info(
+            "ScreenApp tourne toujours",
+            "Elle reste dans la zone de notification, en bas à droite (flèche ^). Clique sur l'icône pour rouvrir.",
+        );
+    }
+}
+
+// ---------- Dessin ----------
+
+struct Painter<'a> {
+    rt: &'a ID2D1HwndRenderTarget,
+    f: &'a Fonts,
+    hits: &'a mut Vec<(R, Act)>,
+    hover: Option<Act>,
+}
+
+impl Painter<'_> {
+    unsafe fn brush(&self, c: D2D1_COLOR_F) -> Option<ID2D1SolidColorBrush> {
+        self.rt.CreateSolidColorBrush(&c, None).ok()
+    }
+
+    unsafe fn gradient(&self, r: R, a: D2D1_COLOR_F, b: D2D1_COLOR_F) -> Option<ID2D1Brush> {
+        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: a }, D2D1_GRADIENT_STOP { position: 1.0, color: b }];
+        let coll = self.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: D2D_POINT_2F { x: r.x, y: r.y },
+            endPoint: D2D_POINT_2F { x: r.x + r.w, y: r.y + r.h },
+        };
+        let br = self.rt.CreateLinearGradientBrush(&props, None, &coll).ok()?;
+        Some(br.into())
+    }
+
+    unsafe fn fill(&self, r: R, radius: f32, c: D2D1_COLOR_F) {
+        if let Some(b) = self.brush(c) {
+            let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+            self.rt.FillRoundedRectangle(&rr, &b);
+        }
+    }
+
+    unsafe fn fill_grad(&self, r: R, radius: f32, a: D2D1_COLOR_F, b: D2D1_COLOR_F) {
+        if let Some(br) = self.gradient(r, a, b) {
+            let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+            self.rt.FillRoundedRectangle(&rr, &br);
+        }
+    }
+
+    unsafe fn stroke(&self, r: R, radius: f32, c: D2D1_COLOR_F, width: f32) {
+        if let Some(b) = self.brush(c) {
+            let rr = D2D1_ROUNDED_RECT { rect: r.inset(width / 2.0, width / 2.0).d2d(), radiusX: radius, radiusY: radius };
+            self.rt.DrawRoundedRectangle(&rr, &b, width, None);
+        }
+    }
+
+    unsafe fn text(&self, s: &str, fmt: &IDWriteTextFormat, r: R, c: D2D1_COLOR_F, align: DWRITE_TEXT_ALIGNMENT) {
+        if let Some(b) = self.brush(c) {
+            let _ = fmt.SetTextAlignment(align);
+            self.rt.DrawText(&w(s), fmt, &r.d2d(), &b, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+
+    unsafe fn left(&self, s: &str, fmt: &IDWriteTextFormat, r: R, c: D2D1_COLOR_F) {
+        self.text(s, fmt, r, c, DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+
+    unsafe fn center(&self, s: &str, fmt: &IDWriteTextFormat, r: R, c: D2D1_COLOR_F) {
+        self.text(s, fmt, r, c, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    fn hit(&mut self, r: R, a: Act) -> bool {
+        self.hits.push((r, a));
+        self.hover == Some(a)
+    }
+
+    /// Logo dessiné en vectoriel : carré arrondi dégradé + viseur.
+    unsafe fn logo(&self, r: R) {
+        self.fill_grad(r, r.w * 0.24, ACCENT_A, ACCENT_C);
+        let Some(white) = self.brush(rgb(0xFFFFFF)) else { return };
+        let s = r.w;
+        let m = s * 0.25;
+        let l = s * 0.18;
+        let t = s * 0.075;
+        let style = self.rt.GetFactory().ok().and_then(|f| {
+            let p = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                ..Default::default()
+            };
+            f.CreateStrokeStyle(&p, None).ok()
+        });
+        let pt = |x: f32, y: f32| D2D_POINT_2F { x: r.x + x, y: r.y + y };
+        for (x, y, dx, dy) in [(m, m, 1.0, 1.0), (s - m, m, -1.0, 1.0), (m, s - m, 1.0, -1.0), (s - m, s - m, -1.0, -1.0)] {
+            self.rt.DrawLine(pt(x, y), pt(x + dx * l, y), &white, t, style.as_ref());
+            self.rt.DrawLine(pt(x, y), pt(x, y + dy * l), &white, t, style.as_ref());
+        }
+        let e = D2D1_ELLIPSE { point: pt(s / 2.0, s / 2.0), radiusX: s * 0.09, radiusY: s * 0.09 };
+        self.rt.FillEllipse(&e, &white);
+    }
+
+    unsafe fn toggle(&mut self, r: R, on: bool, a: Act) {
+        let hov = self.hit(r, a);
+        let track = R::new(r.x + r.w - 44.0, r.y + (r.h - 24.0) / 2.0, 44.0, 24.0);
+        if on {
+            self.fill_grad(track, 12.0, ACCENT_A, ACCENT_B);
+        } else {
+            self.fill(track, 12.0, if hov { rgb(0x343A4B) } else { OFF });
+        }
+        let kx = if on { track.x + track.w - 12.0 } else { track.x + 12.0 };
+        if let Some(b) = self.brush(rgb(0xFFFFFF)) {
+            let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: kx, y: track.y + 12.0 }, radiusX: 8.0, radiusY: 8.0 };
+            self.rt.FillEllipse(&e, &b);
+        }
+    }
+
+    unsafe fn button(&mut self, r: R, label: &str, icon: Option<&str>, primary: bool, a: Act) {
+        let hov = self.hit(r, a);
+        if primary {
+            self.fill_grad(r, 9.0, if hov { rgb(0x9D74FF) } else { ACCENT_A }, if hov { rgb(0x5B9BFF) } else { ACCENT_B });
+        } else {
+            self.fill(r, 9.0, if hov { rgb(0x2A2F3F) } else { rgb(0x222634) });
+            self.stroke(r, 9.0, STROKE, 1.0);
+        }
+        match icon {
+            Some(ic) => {
+                let iw = 18.0;
+                let tw = label.chars().count() as f32 * 7.2;
+                let total = iw + 8.0 + tw;
+                let x0 = r.x + (r.w - total) / 2.0;
+                self.center(ic, &self.f.icon, R::new(x0, r.y, iw, r.h), TEXT);
+                self.left(label, &self.f.body_bold, R::new(x0 + iw + 8.0, r.y, r.w, r.h), TEXT);
+            }
+            None => self.center(label, &self.f.body_bold, r, TEXT),
+        }
+    }
+
+    unsafe fn card(&self, r: R) {
+        self.fill(r, 14.0, CARD);
+        self.stroke(r, 14.0, STROKE, 1.0);
+    }
+
+    /// Ligne de réglage : titre + description à gauche, contrôle à droite.
+    unsafe fn row_text(&self, r: R, title: &str, desc: &str) {
+        self.left(title, &self.f.body_bold, R::new(r.x, r.y + 10.0, r.w - 70.0, 20.0), TEXT);
+        self.left(desc, &self.f.small, R::new(r.x, r.y + 30.0, r.w - 70.0, 34.0), MUTED);
+    }
+
+    unsafe fn separator(&self, x: f32, y: f32, wdt: f32) {
+        self.fill(R::new(x, y, wdt, 1.0), 0.0, STROKE);
+    }
+
+    unsafe fn chip(&mut self, r: R, label: &str, active: bool, a: Act) {
+        let hov = self.hit(r, a);
+        if active {
+            self.fill(r, 8.0, rgb(0x1E2240));
+            if let Some(br) = self.gradient(r, ACCENT_A, ACCENT_C) {
+                let rr = D2D1_ROUNDED_RECT { rect: r.inset(1.0, 1.0).d2d(), radiusX: 8.0, radiusY: 8.0 };
+                self.rt.DrawRoundedRectangle(&rr, &br, 2.0, None);
+            }
+        } else {
+            self.fill(r, 8.0, if hov { rgb(0x2A2F3F) } else { rgb(0x222634) });
+            self.stroke(r, 8.0, STROKE, 1.0);
+        }
+        self.center(label, &self.f.body_bold, r, if active { ACCENT_C } else { TEXT });
+    }
+}
+
+unsafe fn ensure_target(u: &mut Ui) -> Option<ID2D1HwndRenderTarget> {
+    if u.rt.is_none() {
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        GetClientRect(u.hwnd, &mut rc);
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_UNKNOWN, alphaMode: D2D1_ALPHA_MODE_UNKNOWN },
+            dpiX: u.dpi,
+            dpiY: u.dpi,
+            ..Default::default()
+        };
+        let hprops = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd: windows::Win32::Foundation::HWND(u.hwnd as _),
+            pixelSize: D2D_SIZE_U { width: (rc.right - rc.left) as u32, height: (rc.bottom - rc.top) as u32 },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        u.rt = u.factory.CreateHwndRenderTarget(&props, &hprops).ok();
+        if let Some(rt) = &u.rt {
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+        }
+    }
+    u.rt.clone()
+}
+
+unsafe fn render(u: &mut Ui) {
+    let Some(rt) = ensure_target(u) else { return };
+    let c = config::get();
+    let mut hits = Vec::new();
+    rt.BeginDraw();
+    rt.Clear(Some(&BG));
+    {
+        let mut p = Painter { rt: &rt, f: &u.fonts, hits: &mut hits, hover: u.hover };
+        draw_sidebar(&mut p, u.page, &c);
+        let content = R::new(SIDE_W + 40.0, 0.0, WIN_W - SIDE_W - 80.0, WIN_H);
+        u.edit_rect = None;
+        match u.page {
+            Page::Home => draw_home(&mut p, content, &c),
+            Page::Capture => draw_capture(&mut p, content, &c),
+            Page::Keys => draw_keys(&mut p, content, &c, u.recording),
+            Page::Upload => u.edit_rect = draw_upload(&mut p, content, &c),
+            Page::About => draw_about(&mut p, content),
+        }
+    }
+    if rt.EndDraw(None, None).is_err() {
+        u.rt = None; // périphérique perdu : on recrée au prochain dessin
+    }
+    u.hits = hits;
+}
+
+unsafe fn page_header(p: &Painter, r: R, title: &str, subtitle: &str) {
+    p.left(title, &p.f.title, R::new(r.x, 30.0, r.w, 40.0), TEXT);
+    p.left(subtitle, &p.f.body, R::new(r.x, 70.0, r.w, 22.0), MUTED);
+}
+
+unsafe fn draw_sidebar(p: &mut Painter, page: Page, c: &config::Config) {
+    p.fill(R::new(0.0, 0.0, SIDE_W, WIN_H), 0.0, SIDEBAR);
+    p.fill(R::new(SIDE_W - 1.0, 0.0, 1.0, WIN_H), 0.0, STROKE);
+    p.logo(R::new(22.0, 24.0, 40.0, 40.0));
+    p.left("ScreenApp", &p.f.brand, R::new(74.0, 24.0, 150.0, 24.0), TEXT);
+    p.left(concat!("v", env!("CARGO_PKG_VERSION")), &p.f.small, R::new(74.0, 46.0, 150.0, 18.0), MUTED);
+
+    let items = [
+        (Page::Home, IC_HOME, "Accueil"),
+        (Page::Capture, IC_CAMERA, "Capture"),
+        (Page::Keys, IC_KEYBOARD, "Raccourcis"),
+        (Page::Upload, IC_UPLOAD, "Envoi en ligne"),
+        (Page::About, IC_INFO, "À propos"),
+    ];
+    let mut y = 96.0;
+    for (pg, ic, label) in items {
+        let r = R::new(12.0, y, SIDE_W - 24.0, 40.0);
+        let hov = p.hit(r, Act::Nav(pg));
+        if pg == page {
+            p.fill(r, 9.0, rgb(0x222638));
+            p.fill_grad(R::new(r.x, r.y + 10.0, 3.0, 20.0), 1.5, ACCENT_A, ACCENT_C);
+        } else if hov {
+            p.fill(r, 9.0, rgb(0x1B1E29));
+        }
+        let col = if pg == page { TEXT } else { rgb(0xB4B9C9) };
+        p.center(ic, &p.f.icon, R::new(r.x + 10.0, r.y, 24.0, r.h), if pg == page { ACCENT_C } else { col });
+        p.left(label, &p.f.body_bold, R::new(r.x + 44.0, r.y, r.w - 50.0, r.h), col);
+        y += 44.0;
+    }
+
+    // État en bas du menu.
+    let r = R::new(12.0, WIN_H - 64.0, SIDE_W - 24.0, 44.0);
+    p.fill(r, 10.0, rgb(0x181B25));
+    if let Some(b) = p.brush(GOOD) {
+        let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: r.x + 18.0, y: r.y + 22.0 }, radiusX: 4.0, radiusY: 4.0 };
+        p.rt.FillEllipse(&e, &b);
+    }
+    p.left("Prête", &p.f.body_bold, R::new(r.x + 32.0, r.y + 4.0, r.w - 36.0, 20.0), TEXT);
+    p.left(&config::hotkey_text(c.hk_region), &p.f.small, R::new(r.x + 32.0, r.y + 22.0, r.w - 36.0, 18.0), MUTED);
+}
+
+unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
+    let mut y = 30.0;
+    if !c.welcome_done {
+        // Bandeau de bienvenue (premier lancement).
+        let b = R::new(r.x, y, r.w, 132.0);
+        p.fill_grad(b, 16.0, rgb(0x2A1F5C), rgb(0x10325C));
+        p.stroke(b, 16.0, rgb(0x3B3470), 1.0);
+        p.left("Bienvenue dans ScreenApp 👋", &p.f.title, R::new(b.x + 24.0, b.y + 16.0, b.w - 48.0, 36.0), TEXT);
+        p.left(
+            "Vérifie en 30 secondes où vont tes captures (onglet Capture) et ta touche (onglet Raccourcis). Tout s'enregistre tout seul.",
+            &p.f.body,
+            R::new(b.x + 24.0, b.y + 52.0, b.w - 48.0, 40.0),
+            rgb(0xD6D9F5),
+        );
+        p.button(R::new(b.x + 24.0, b.y + 92.0, 150.0, 30.0), "Régler la capture", None, true, Act::Nav(Page::Capture));
+        p.button(R::new(b.x + 184.0, b.y + 92.0, 110.0, 30.0), "C'est bon", None, false, Act::WelcomeDone);
+        y += 152.0;
+    } else {
+        page_header(p, r, "Accueil", "Capture, dessine, partage. Le plus léger possible.");
+        y = 116.0;
+    }
+
+    // Deux grandes actions.
+    let gap = 16.0;
+    let cw = (r.w - gap) / 2.0;
+    for (i, (ic, title, key, act)) in [
+        (IC_CROP, "Capturer une zone", config::hotkey_text(c.hk_region), Act::CaptureRegion),
+        (IC_FULL, "Écran entier", config::hotkey_text(c.hk_full), Act::CaptureFull),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cr = R::new(r.x + i as f32 * (cw + gap), y, cw, 128.0);
+        let hov = p.hit(cr, act);
+        p.fill(cr, 16.0, if hov { CARD_HOVER } else { CARD });
+        if hov {
+            if let Some(br) = p.gradient(cr, ACCENT_A, ACCENT_C) {
+                let rr = D2D1_ROUNDED_RECT { rect: cr.inset(0.75, 0.75).d2d(), radiusX: 16.0, radiusY: 16.0 };
+                p.rt.DrawRoundedRectangle(&rr, &br, 1.5, None);
+            }
+        } else {
+            p.stroke(cr, 16.0, STROKE, 1.0);
+        }
+        let ib = R::new(cr.x + 20.0, cr.y + 20.0, 44.0, 44.0);
+        p.fill_grad(ib, 12.0, ACCENT_A, ACCENT_B);
+        p.center(ic, &p.f.icon_big, ib.inset(0.0, -2.0), TEXT);
+        p.left(title, &p.f.h2, R::new(cr.x + 20.0, cr.y + 74.0, cw - 40.0, 22.0), TEXT);
+        p.left(&key, &p.f.small, R::new(cr.x + 20.0, cr.y + 96.0, cw - 40.0, 18.0), MUTED);
+    }
+    y += 128.0 + 20.0;
+
+    // Destination.
+    let dr = R::new(r.x, y, r.w, 76.0);
+    p.card(dr);
+    let ib = R::new(dr.x + 18.0, dr.y + 18.0, 40.0, 40.0);
+    p.fill(ib, 10.0, rgb(0x232838));
+    p.center(if c.save { IC_FOLDER } else { IC_PASTE }, &p.f.icon, ib, ACCENT_C);
+    if c.save {
+        p.left("Dossier des captures", &p.f.body_bold, R::new(dr.x + 72.0, dr.y + 16.0, dr.w - 220.0, 20.0), TEXT);
+        p.left(&c.folder, &p.f.small, R::new(dr.x + 72.0, dr.y + 38.0, dr.w - 220.0, 20.0), MUTED);
+        p.button(R::new(dr.x + dr.w - 128.0, dr.y + 22.0, 110.0, 32.0), "Ouvrir", Some(IC_FOLDER), false, Act::OpenFolder);
+    } else {
+        p.left("Presse-papiers uniquement", &p.f.body_bold, R::new(dr.x + 72.0, dr.y + 16.0, dr.w - 220.0, 20.0), TEXT);
+        p.left("Aucun fichier n'est créé : colle ta capture avec Ctrl+V.", &p.f.small, R::new(dr.x + 72.0, dr.y + 38.0, dr.w - 220.0, 20.0), MUTED);
+        p.button(R::new(dr.x + dr.w - 128.0, dr.y + 22.0, 110.0, 32.0), "Modifier", None, false, Act::Nav(Page::Capture));
+    }
+    y += 76.0 + 16.0;
+
+    if y + 40.0 < WIN_H {
+        p.left(
+            "Astuce : après la sélection, 1 à 6 changent d'outil, molette = épaisseur, Ctrl+Z annule, Entrée valide.",
+            &p.f.small,
+            R::new(r.x, y, r.w, 36.0),
+            MUTED,
+        );
+    }
+}
+
+unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
+    page_header(p, r, "Capture", "Où vont tes captures et ce qui se passe après.");
+    let rows: Vec<(&str, String, Act, Option<bool>)> = vec![
+        (
+            "Enregistrer les captures sur ce PC",
+            "Désactivé : la capture va seulement dans le presse-papiers (Ctrl+V).".into(),
+            Act::ToggleSave,
+            Some(c.save),
+        ),
+        ("Dossier de destination", if c.save { c.folder.clone() } else { "Inutile tant que l'enregistrement est désactivé.".into() }, Act::ChangeFolder, None),
+        ("Outils de dessin après la sélection", "Flèches, rectangles, texte, flou… avant de valider. Sinon la zone est capturée directement.".into(), Act::ToggleAnnotate, Some(c.annotate)),
+        ("Notifications Windows", "Un petit message confirme chaque capture et chaque lien copié.".into(), Act::ToggleNotify, Some(c.notify)),
+        ("Lancer au démarrage de Windows", "ScreenApp démarre en silence avec Windows.".into(), Act::ToggleAutostart, Some(crate::autostart::is_enabled())),
+    ];
+    let card = R::new(r.x, 112.0, r.w, rows.len() as f32 * 68.0 + 8.0);
+    p.card(card);
+    let mut y = card.y + 4.0;
+    for (i, (title, desc, act, val)) in rows.into_iter().enumerate() {
+        let row = R::new(card.x + 20.0, y, card.w - 40.0, 68.0);
+        p.row_text(row, title, &desc);
+        match val {
+            Some(on) => p.toggle(R::new(row.x + row.w - 60.0, row.y, 60.0, row.h), on, act),
+            None => {
+                if c.save {
+                    p.button(R::new(row.x + row.w - 112.0, row.y + 18.0, 112.0, 32.0), "Changer…", Some(IC_FOLDER), false, act);
+                }
+            }
+        }
+        if i < 4 {
+            p.separator(row.x, y + 68.0, row.w);
+        }
+        y += 68.0;
+    }
+}
+
+unsafe fn draw_keys(p: &mut Painter, r: R, c: &config::Config, recording: Option<u8>) {
+    page_header(p, r, "Raccourcis", "Clique sur une touche puis appuie sur la combinaison de ton choix.");
+    let card = R::new(r.x, 112.0, r.w, 3.0 * 68.0 + 8.0);
+    p.card(card);
+    let mut y = card.y + 4.0;
+    for (i, title, desc, hk) in [
+        (1u8, "Capturer une zone", "Fige l'écran, tu sélectionnes, tu dessines, tu valides.", c.hk_region),
+        (2u8, "Capturer l'écran entier", "Tous les moniteurs, sans rien demander.", c.hk_full),
+    ] {
+        let row = R::new(card.x + 20.0, y, card.w - 40.0, 68.0);
+        p.row_text(row, title, desc);
+        let rec = recording == Some(i);
+        let label = if rec { "Appuie sur une touche…".to_string() } else { config::hotkey_text(hk) };
+        p.chip(R::new(row.x + row.w - 190.0, row.y + 16.0, 190.0, 36.0), &label, rec, Act::Record(i));
+        p.separator(row.x, y + 68.0, row.w);
+        y += 68.0;
+    }
+    let row = R::new(card.x + 20.0, y, card.w - 40.0, 68.0);
+    p.row_text(row, "Remplacer l'Outil Capture de Windows", "Windows 11 ouvre son propre outil avec Impr. écran : activé, la touche revient à ScreenApp.");
+    p.toggle(R::new(row.x + row.w - 60.0, row.y, 60.0, row.h), !crate::autostart::snipping_on_printscreen(), Act::ToggleSnip);
+
+    let by = card.y + card.h + 18.0;
+    p.button(R::new(r.x, by, 180.0, 34.0), "Rétablir par défaut", None, false, Act::ResetKeys);
+    p.left(
+        "Les touches sont interceptées avant les jeux, même en plein écran. Échap annule l'enregistrement.",
+        &p.f.small,
+        R::new(r.x + 196.0, by, r.w - 196.0, 34.0),
+        MUTED,
+    );
+}
+
+/// Renvoie l'emplacement du champ « Client ID » s'il doit être affiché.
+unsafe fn draw_upload(p: &mut Painter, r: R, c: &config::Config) -> Option<R> {
+    page_header(p, r, "Envoi en ligne", "Envoi automatique après chaque capture : le lien est copié tout seul.");
+    let gap = 12.0;
+    let cw = (r.w - gap) / 2.0;
+    let opts = [
+        (Upload::None, "Aucun", "Les captures restent sur ton PC."),
+        (Upload::Catbox, "Catbox", "Permanent, sans compte."),
+        (Upload::Litterbox, "Litterbox", "Supprimé après 72 h."),
+        (Upload::Imgur, "Imgur", "Demande un Client ID gratuit."),
+    ];
+    for (i, (u, title, desc)) in opts.into_iter().enumerate() {
+        let cr = R::new(r.x + (i % 2) as f32 * (cw + gap), 112.0 + (i / 2) as f32 * (72.0 + gap), cw, 72.0);
+        let hov = p.hit(cr, Act::SetUpload(u));
+        let sel = c.upload == u;
+        p.fill(cr, 14.0, if hov || sel { CARD_HOVER } else { CARD });
+        if sel {
+            if let Some(br) = p.gradient(cr, ACCENT_A, ACCENT_C) {
+                let rr = D2D1_ROUNDED_RECT { rect: cr.inset(1.0, 1.0).d2d(), radiusX: 14.0, radiusY: 14.0 };
+                p.rt.DrawRoundedRectangle(&rr, &br, 2.0, None);
+            }
+        } else {
+            p.stroke(cr, 14.0, STROKE, 1.0);
+        }
+        // Bouton radio.
+        let cx = cr.x + 26.0;
+        let cy = cr.y + cr.h / 2.0;
+        if let (Some(ring), Some(dot)) = (p.brush(if sel { ACCENT_C } else { MUTED }), p.brush(ACCENT_C)) {
+            let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 8.0, radiusY: 8.0 };
+            p.rt.DrawEllipse(&e, &ring, 1.5, None);
+            if sel {
+                let e2 = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 4.0, radiusY: 4.0 };
+                p.rt.FillEllipse(&e2, &dot);
+            }
+        }
+        p.left(title, &p.f.body_bold, R::new(cr.x + 46.0, cr.y + 14.0, cr.w - 56.0, 22.0), TEXT);
+        p.left(desc, &p.f.small, R::new(cr.x + 46.0, cr.y + 36.0, cr.w - 56.0, 20.0), MUTED);
+    }
+    let mut y = 112.0 + 2.0 * (72.0 + gap) + 6.0;
+    let mut edit = None;
+    if c.upload == Upload::Imgur {
+        p.left("Client ID Imgur", &p.f.body_bold, R::new(r.x, y, 140.0, 34.0), TEXT);
+        let field = R::new(r.x + 140.0, y, r.w - 140.0 - 150.0, 34.0);
+        p.fill(field, 8.0, rgb(0x181B25));
+        p.stroke(field, 8.0, STROKE, 1.0);
+        edit = Some(field.inset(12.0, 8.0));
+        p.button(R::new(r.x + r.w - 140.0, y, 140.0, 34.0), "Créer un Client ID", Some(IC_LINK), false, Act::ImgurHelp);
+        y += 50.0;
+    }
+
+    p.left("Envoyer maintenant", &p.f.h2, R::new(r.x, y, r.w, 24.0), TEXT);
+    y += 32.0;
+    let bw = (r.w - 2.0 * gap) / 3.0;
+    p.button(R::new(r.x, y, bw, 38.0), "Fichier → Catbox", Some(IC_VIDEO), false, Act::SendFile(false));
+    p.button(R::new(r.x + bw + gap, y, bw, 38.0), "Fichier → 72 h", Some(IC_VIDEO), false, Act::SendFile(true));
+    p.button(R::new(r.x + 2.0 * (bw + gap), y, bw, 38.0), "Texte → paste.rs", Some(IC_PASTE), false, Act::SendText);
+    p.left(
+        "Vidéos et fichiers : Catbox jusqu'à 200 Mo, Litterbox jusqu'à 1 Go. Le texte vient du presse-papiers.",
+        &p.f.small,
+        R::new(r.x, y + 46.0, r.w, 20.0),
+        MUTED,
+    );
+    edit
+}
+
+unsafe fn draw_about(p: &mut Painter, r: R) {
+    page_header(p, r, "À propos", "Un outil de capture qui ne se fait pas remarquer.");
+    let card = R::new(r.x, 112.0, r.w, 170.0);
+    p.card(card);
+    p.logo(R::new(card.x + 24.0, card.y + 24.0, 72.0, 72.0));
+    p.left("ScreenApp", &p.f.title, R::new(card.x + 116.0, card.y + 24.0, 300.0, 36.0), TEXT);
+    p.left(concat!("Version ", env!("CARGO_PKG_VERSION")), &p.f.body, R::new(card.x + 116.0, card.y + 60.0, 300.0, 20.0), MUTED);
+    let mem = crate::memory_mb();
+    p.left(
+        &format!("Mémoire utilisée en ce moment : {mem:.1} Mo (moins quand cette fenêtre est fermée)."),
+        &p.f.small,
+        R::new(card.x + 116.0, card.y + 84.0, card.w - 140.0, 20.0),
+        MUTED,
+    );
+    let by = card.y + 120.0;
+    p.button(R::new(card.x + 24.0, by, 150.0, 34.0), "Code source", Some(IC_LINK), false, Act::GitHub);
+    p.button(R::new(card.x + 186.0, by, 170.0, 34.0), "Journal d'erreurs", None, false, Act::OpenLog);
+    p.button(R::new(card.x + card.w - 174.0, by, 150.0, 34.0), "Quitter ScreenApp", None, false, Act::Quit);
+}
+
+// ---------- Champ texte natif (Client ID Imgur) ----------
+
+/// Crée, place ou retire le champ texte selon la page affichée.
+unsafe fn sync_edit() {
+    let Some((hwnd, rect, edit, dpi)) = with(|u| (u.hwnd, u.edit_rect, u.edit, u.dpi)) else { return };
+    let s = dpi / 96.0;
+    match rect {
+        Some(r) => {
+            let (x, y, wdt, h) = ((r.x * s) as i32, (r.y * s) as i32, (r.w * s) as i32, (r.h * s) as i32);
+            if edit.is_null() {
+                let font = CreateFontW(
+                    -((13.5 * s) as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr(),
+                );
+                let e = CreateWindowExW(
+                    0,
+                    wide("EDIT").as_ptr(),
+                    wide(&config::get().imgur_id).as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                    x, y, wdt, h,
+                    hwnd, 900 as _, GetModuleHandleW(null()), null(),
+                );
+                SendMessageW(e, WM_SETFONT, font as usize, 1);
+                SendMessageW(e, 0x1501 /* EM_SETCUEBANNER */, 1, wide("Colle ici ton Client ID").as_ptr() as isize);
+                with(|u| {
+                    u.edit = e;
+                    u.edit_font = font;
+                });
+            } else {
+                SetWindowPos(edit, null_mut(), x, y, wdt, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        None => {
+            if !edit.is_null() {
+                DestroyWindow(edit);
+                with(|u| {
+                    u.edit = null_mut();
+                    if !u.edit_font.is_null() {
+                        DeleteObject(u.edit_font);
+                    }
+                    u.edit_font = null_mut();
+                });
+            }
+        }
+    }
+}
+
+// ---------- Actions ----------
+
+unsafe fn redraw() {
+    if let Some(h) = with(|u| u.hwnd) {
+        InvalidateRect(h, null(), 0);
+    }
+}
+
+/// Réaffiche la fenêtre cachée pendant une capture lancée depuis elle.
+pub fn show_again() {
+    if let Some(h) = with(|u| u.hwnd) {
+        unsafe {
+            ShowWindow(h, SW_SHOW);
+            SetForegroundWindow(h);
+        }
+    }
+}
+
+/// Après un changement de réglages venu d'ailleurs (menu de l'icône…).
+pub fn refresh() {
+    unsafe { redraw() };
+}
+
+unsafe fn act(a: Act) {
+    let Some((hwnd, main)) = with(|u| (u.hwnd, u.main)) else { return };
+    // Tout clic ailleurs annule un enregistrement de touche en cours.
+    if !matches!(a, Act::Record(_)) {
+        if with(|u| u.recording.take()).flatten().is_some() {
+            crate::hotkeys::record_to(null_mut());
+        }
+    }
+    match a {
+        Act::Nav(p) => {
+            with(|u| u.page = p);
+        }
+        Act::WelcomeDone => config::update(|c| c.welcome_done = true),
+        Act::CaptureRegion | Act::CaptureFull => {
+            // On cache la fenêtre le temps de la capture (lParam = 1 : la réafficher après).
+            ShowWindow(hwnd, SW_HIDE);
+            let id = if a == Act::CaptureRegion { crate::CMD_REGION } else { crate::CMD_FULL };
+            PostMessageW(main, WM_COMMAND, id, 1);
+        }
+        Act::OpenFolder => {
+            PostMessageW(main, WM_COMMAND, crate::CMD_FOLDER, 0);
+        }
+        Act::ToggleSave => config::update(|c| c.save = !c.save),
+        Act::ChangeFolder => {
+            if let Some(dir) = crate::pick_folder(hwnd) {
+                config::update(|c| c.folder = dir);
+            }
+        }
+        Act::ToggleAnnotate => config::update(|c| c.annotate = !c.annotate),
+        Act::ToggleNotify => config::update(|c| c.notify = !c.notify),
+        Act::ToggleAutostart => crate::autostart::set_enabled(!crate::autostart::is_enabled()),
+        Act::ToggleSnip => crate::autostart::set_snipping_on_printscreen(!crate::autostart::snipping_on_printscreen()),
+        Act::Record(i) => {
+            let cur = with(|u| u.recording).flatten();
+            if cur == Some(i) {
+                with(|u| u.recording = None);
+                crate::hotkeys::record_to(null_mut());
+            } else {
+                with(|u| u.recording = Some(i));
+                crate::hotkeys::record_to(hwnd);
+            }
+        }
+        Act::ResetKeys => {
+            let d = config::Config::default();
+            config::update(|c| {
+                c.hk_region = d.hk_region;
+                c.hk_full = d.hk_full;
+            });
+        }
+        Act::SetUpload(up) => config::update(|c| c.upload = up),
+        Act::ImgurHelp => crate::open_url("https://api.imgur.com/oauth2/addclient"),
+        Act::SendFile(litter) => {
+            PostMessageW(main, WM_COMMAND, if litter { crate::CMD_SEND_FILE_LITTER } else { crate::CMD_SEND_FILE_CATBOX }, 0);
+        }
+        Act::SendText => {
+            PostMessageW(main, WM_COMMAND, crate::CMD_SEND_TEXT, 0);
+        }
+        Act::GitHub => crate::open_url("https://github.com/ireptorr/capt"),
+        Act::OpenLog => {
+            let p = config::data_dir().join("screenapp.log");
+            if !p.exists() {
+                crate::log::line("Journal créé.");
+            }
+            crate::open_url(&p.to_string_lossy());
+        }
+        Act::Quit => {
+            PostMessageW(main, WM_COMMAND, crate::CMD_QUIT, 0);
+        }
+    }
+    redraw();
+}
+
+unsafe fn on_key_recorded(vk: u32, mods: u32) {
+    let Some(which) = with(|u| u.recording.take()).flatten() else { return };
+    if vk == VK_ESCAPE as u32 && mods == 0 {
+        redraw();
+        return;
+    }
+    let hk = config::Hotkey { mods, vk };
+    // Touche inconnue de la liste : on garde quand même (le nom affichera « ? »).
+    config::update(|c| {
+        let (mine, other) = if which == 1 { (&mut c.hk_region, c.hk_full) } else { (&mut c.hk_full, c.hk_region) };
+        if other != hk {
+            *mine = hk;
+        }
+    });
+    redraw();
+}
+
+// ---------- Fenêtre ----------
+
+unsafe fn mouse_pos(lp: LPARAM, dpi: f32) -> (f32, f32) {
+    let (x, y) = crate::util::point_from_lparam(lp);
+    let s = dpi / 96.0;
+    (x as f32 / s, y as f32 / s)
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            BeginPaint(hwnd, &mut ps);
+            with(|u| render(u));
+            EndPaint(hwnd, &ps);
+            sync_edit();
+            0
+        }
+        WM_SIZE => {
+            with(|u| {
+                if let Some(rt) = &u.rt {
+                    let wdt = (lp & 0xFFFF) as u32;
+                    let h = ((lp >> 16) & 0xFFFF) as u32;
+                    let _ = rt.Resize(&D2D_SIZE_U { width: wdt, height: h });
+                }
+            });
+            0
+        }
+        WM_DPICHANGED => {
+            let dpi = (wp & 0xFFFF) as f32;
+            with(|u| {
+                u.dpi = dpi;
+                u.rt = None;
+            });
+            let r = &*(lp as *const RECT);
+            SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            // Le champ texte est recréé à la bonne taille.
+            if let Some(e) = with(|u| u.edit) {
+                if !e.is_null() {
+                    DestroyWindow(e);
+                    with(|u| u.edit = null_mut());
+                }
+            }
+            redraw();
+            0
+        }
+        WM_MOUSEMOVE => {
+            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+            TrackMouseEvent(&mut tme);
+            let changed = with(|u| {
+                let (x, y) = mouse_pos(lp, u.dpi);
+                let h = u.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, a)| *a);
+                let changed = h != u.hover;
+                u.hover = h;
+                changed
+            })
+            .unwrap_or(false);
+            if changed {
+                redraw();
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            with(|u| u.hover = None);
+            redraw();
+            0
+        }
+        WM_SETCURSOR => {
+            if (lp & 0xFFFF) as u32 == HTCLIENT {
+                let hand = with(|u| u.hover.is_some()).unwrap_or(false);
+                SetCursor(LoadCursorW(null_mut(), if hand { IDC_HAND } else { IDC_ARROW }));
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_LBUTTONUP => {
+            let a = with(|u| {
+                let (x, y) = mouse_pos(lp, u.dpi);
+                u.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, a)| *a)
+            })
+            .flatten();
+            if let Some(a) = a {
+                act(a);
+            } else if with(|u| u.recording.take()).flatten().is_some() {
+                crate::hotkeys::record_to(null_mut());
+                redraw();
+            }
+            0
+        }
+        crate::hotkeys::WM_KEY_RECORDED => {
+            on_key_recorded(wp as u32, lp as u32);
+            0
+        }
+        WM_COMMAND => {
+            // Saisie dans le champ Client ID Imgur.
+            if (wp & 0xFFFF) == 900 && ((wp >> 16) & 0xFFFF) as u32 == EN_CHANGE {
+                let e = lp as HWND;
+                let n = GetWindowTextLengthW(e);
+                let mut buf = vec![0u16; n as usize + 1];
+                GetWindowTextW(e, buf.as_mut_ptr(), buf.len() as i32);
+                let id = String::from_utf16_lossy(&buf[..n as usize]).trim().to_string();
+                let mut c = config::get();
+                c.imgur_id = id;
+                c.save();
+                config::set_current(c);
+            }
+            0
+        }
+        WM_CTLCOLOREDIT => {
+            let dc = wp as HDC;
+            SetTextColor(dc, TEXT_COLORREF);
+            SetBkColor(dc, FIELD_COLORREF);
+            with(|u| u.edit_brush as LRESULT).unwrap_or(0)
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            destroy(hwnd);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}

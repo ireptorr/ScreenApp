@@ -1,4 +1,4 @@
-// Compile res/capt.rc (icône, manifeste DPI, infos de version) et l'attache au .exe.
+// Compile res/screenapp.rc (icône, manifeste DPI, infos de version) et l'attache au .exe.
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
@@ -6,14 +6,14 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("capt_res.o");
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("screenapp_res.o");
     let env_target = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if env_target == "gnu" {
         let windres = env::var("WINDRES").unwrap_or_else(|_| {
             if cfg!(windows) { "windres".into() } else { "x86_64-w64-mingw32-windres".into() }
         });
         let ok = Command::new(windres)
-            .args(["-I", "res", "-i", "res/capt.rc", "-O", "coff", "-o"])
+            .args(["-I", "res", "-i", "res/screenapp.rc", "-O", "coff", "-o"])
             .arg(&out)
             .status()
             .map(|s| s.success())
@@ -29,7 +29,7 @@ fn main() {
         let ok = Command::new("rc")
             .args(["/nologo", "/fo"])
             .arg(&res)
-            .arg("res/capt.rc")
+            .arg("res/screenapp.rc")
             .status()
             .map(|s| s.success())
             .unwrap_or(false);

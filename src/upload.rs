@@ -35,7 +35,7 @@ impl Drop for Handle {
 fn post(host: &str, path: &str, headers: &str, body: &[u8]) -> Result<(u32, String), String> {
     unsafe {
         let session = Handle(WinHttpOpen(
-            wide("Capt/0.2").as_ptr(),
+            wide("ScreenApp/0.3").as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             null(),
             null(),
@@ -107,7 +107,7 @@ fn post(host: &str, path: &str, headers: &str, body: &[u8]) -> Result<(u32, Stri
 }
 
 fn multipart(fields: &[(&str, &str)], file_field: &str, file_name: &str, data: &[u8]) -> (String, Vec<u8>) {
-    let boundary = "----CaptBoundary7d1f3b2a9c";
+    let boundary = "----ScreenAppBoundary7d1f3b2a9c";
     let mut body = Vec::with_capacity(data.len() + 512);
     for (k, v) in fields {
         body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());

@@ -9,7 +9,7 @@ pub struct Hotkey {
     pub vk: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Upload {
     None,
     Imgur,
@@ -27,14 +27,6 @@ impl Upload {
             Upload::Litterbox => "litterbox",
         }
     }
-    pub fn label(self) -> &'static str {
-        match self {
-            Upload::None => "Aucun (rester en local)",
-            Upload::Imgur => "Imgur",
-            Upload::Catbox => "Catbox (permanent, sans compte)",
-            Upload::Litterbox => "Litterbox (supprimé après 72 h)",
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -47,6 +39,8 @@ pub struct Config {
     pub hk_full: Hotkey,
     pub upload: Upload,
     pub imgur_id: String,
+    pub welcome_done: bool,
+    pub tray_hint_shown: bool,
 }
 
 impl Default for Config {
@@ -60,13 +54,20 @@ impl Default for Config {
             hk_full: Hotkey { mods: MOD_CONTROL, vk: VK_SNAPSHOT as u32 },
             upload: Upload::None,
             imgur_id: String::new(),
+            welcome_done: false,
+            tray_hint_shown: false,
         }
     }
 }
 
-fn path() -> PathBuf {
+/// Dossier des données de l'app : %APPDATA%\ScreenApp.
+pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("Capt").join("config.ini")
+    base.join("ScreenApp")
+}
+
+fn path() -> PathBuf {
+    data_dir().join("config.ini")
 }
 
 fn parse_hotkey(v: &str) -> Option<Hotkey> {
@@ -77,7 +78,13 @@ fn parse_hotkey(v: &str) -> Option<Hotkey> {
 impl Config {
     /// Charge les réglages ; `None` au tout premier lancement.
     pub fn load() -> Option<Config> {
-        let text = std::fs::read_to_string(path()).ok()?;
+        let text = std::fs::read_to_string(path())
+            .or_else(|_| {
+                // Reprise des réglages de l'ancienne version (Capt).
+                let old = data_dir().with_file_name("Capt").join("config.ini");
+                std::fs::read_to_string(old)
+            })
+            .ok()?;
         let mut c = Config::default();
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
@@ -91,6 +98,8 @@ impl Config {
                 "hotkey_full" => c.hk_full = parse_hotkey(v).unwrap_or(c.hk_full),
                 "upload" => c.upload = Upload::ALL.into_iter().find(|u| u.key() == v).unwrap_or(Upload::None),
                 "imgur_client_id" => c.imgur_id = v.to_string(),
+                "welcome_done" => c.welcome_done = v == "1",
+                "tray_hint_shown" => c.tray_hint_shown = v == "1",
                 _ => {}
             }
         }
@@ -100,12 +109,12 @@ impl Config {
     pub fn save(&self) {
         let b = |v: bool| if v { "1" } else { "0" };
         let text = format!(
-            "# Réglages de Capt (modifiables via clic droit sur l'icône > Paramètres)\r\n\
+            "# Réglages de ScreenApp (modifiables dans l'app)\r\n\
              save={}\r\nfolder={}\r\nannotate={}\r\nnotify={}\r\n\
-             hotkey_region={},{}\r\nhotkey_full={},{}\r\nupload={}\r\nimgur_client_id={}\r\n",
+             hotkey_region={},{}\r\nhotkey_full={},{}\r\nupload={}\r\nimgur_client_id={}\r\nwelcome_done={}\r\ntray_hint_shown={}\r\n",
             b(self.save), self.folder, b(self.annotate), b(self.notify),
             self.hk_region.mods, self.hk_region.vk, self.hk_full.mods, self.hk_full.vk,
-            self.upload.key(), self.imgur_id,
+            self.upload.key(), self.imgur_id, b(self.welcome_done), b(self.tray_hint_shown),
         );
         let p = path();
         if let Some(dir) = p.parent() {
@@ -137,4 +146,28 @@ pub fn hotkey_text(h: Hotkey) -> String {
     }
     let name = key_choices().into_iter().find(|(_, vk)| *vk == h.vk).map(|(n, _)| n).unwrap_or_else(|| "?".into());
     s + &name
+}
+
+// ---- Réglages courants, partagés par toute l'app (thread UI unique) ----
+
+thread_local! {
+    static CURRENT: std::cell::RefCell<Config> = std::cell::RefCell::new(Config::default());
+}
+
+pub fn get() -> Config {
+    CURRENT.with(|c| c.borrow().clone())
+}
+
+pub fn set_current(c: Config) {
+    CURRENT.with(|cur| *cur.borrow_mut() = c);
+}
+
+/// Modifie les réglages, les enregistre et les applique tout de suite.
+pub fn update(f: impl FnOnce(&mut Config)) {
+    let mut c = get();
+    f(&mut c);
+    c.save();
+    crate::hotkeys::set(c.hk_region, c.hk_full);
+    set_current(c);
+    crate::on_config_changed();
 }

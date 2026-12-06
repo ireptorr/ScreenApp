@@ -1,28 +1,29 @@
-# Capt
+# ScreenApp
 
 Outil de capture d'écran ultra léger pour Windows 10/11, inspiré de ShareX mais volontairement minimal.
 
-- Un seul `.exe` d'environ 430 Ko, aucune dépendance, aucune installation.
-- Rust + API Windows natives (Win32/GDI, DXGI, WinHTTP), sans framework graphique.
+- Un `.exe` d'environ 510 Ko et un installateur de 440 Ko (par utilisateur, sans droits admin).
+- Rust + API Windows natives (Win32, Direct2D, DXGI, WinHTTP), sans framework graphique.
+- La fenêtre de l'app n'existe que lorsqu'elle est ouverte : fermée, ScreenApp reste dans la zone de notification avec quelques Mo de RAM.
 - Rien à l'écran : juste une icône dans la zone de notification. 0 % de CPU au repos.
 
-## Premier lancement
+## Installation
 
-Une fenêtre de bienvenue demande :
-- s'il faut **enregistrer les captures sur le PC** et dans quel dossier (décoché = presse-papiers seulement) ;
-- les **raccourcis clavier** (zone et écran entier) ;
-- si les outils de dessin s'ouvrent après la sélection, si une notification s'affiche ;
-- un **hébergement automatique** éventuel (Imgur, Catbox, Litterbox) : le lien est alors copié après l'envoi ;
-- le lancement au démarrage de Windows.
+Lance `ScreenApp-Setup-x.y.z.exe` : l'app s'installe dans `%LOCALAPPDATA%\Programs\ScreenApp`, avec un raccourci dans le Menu Démarrer (et sur le Bureau si coché), le lancement au démarrage en option, et une désinstallation dans *Paramètres > Applications*.
+Les réglages vivent dans `%APPDATA%\ScreenApp\config.ini` et survivent aux mises à jour. Le journal de diagnostic est dans le même dossier (`screenapp.log`).
 
-Tout reste modifiable : clic droit sur l'icône > **Paramètres…**
-Les réglages sont dans `%APPDATA%\Capt\config.ini`.
+Construire l'installateur (Linux) : `sudo apt install nsis`, puis `cd installer && makensis -DVERSION=0.3.0 screenapp.nsi` (résultat dans `dist/`).
+
+## Fenêtre de l'app
+
+Menu latéral : Accueil (captures en un clic), Capture (enregistrer sur le PC ou presse-papiers seul, dossier, outils de dessin, notifications, démarrage), Raccourcis (clique puis appuie sur la touche voulue), Envoi en ligne, À propos.
+Fermer la fenêtre (croix) laisse ScreenApp active dans la zone de notification ; un clic sur l'icône la rouvre.
 
 ## Utilisation
 
 | Action | Par défaut |
 |---|---|
-| Capturer une zone | `Impr. écran`, ou clic gauche sur l'icône |
+| Capturer une zone | `Impr. écran` |
 | Capturer l'écran entier (tous les moniteurs) | `Ctrl` + `Impr. écran` |
 | Annuler | `Échap` ou clic droit |
 
@@ -54,7 +55,7 @@ Imgur demande un *Client ID* gratuit : https://api.imgur.com/oauth2/addclient (a
 - L'image est lue par **DXGI Desktop Duplication**, directement à la sortie du GPU : les jeux DirectX/Vulkan/OpenGL en plein écran ou en fenêtré ne donnent plus d'écran noir. GDI ne sert que de secours.
 - Les raccourcis passent par un **hook clavier bas niveau** sur un thread dédié : la touche est vue avant le jeu (et avant l'Outil Capture de Windows), puis avalée.
 - Limites honnêtes :
-  - un jeu lancé **en administrateur** ne laisse pas passer les touches vers une app normale : lance alors Capt en administrateur aussi ;
+  - un jeu lancé **en administrateur** ne laisse pas passer les touches vers une app normale : lance alors ScreenApp en administrateur aussi ;
   - les vieux jeux en **plein écran exclusif** (DirectX 9 surtout) peuvent se minimiser quand la sélection de zone s'ouvre ; l'image est déjà figée donc la capture marche, et `Ctrl+Impr. écran` (écran entier) ne vole jamais le focus ;
   - le **contenu protégé** (Netflix, etc.) reste noir, et certains anti-triche peuvent bloquer la capture : c'est voulu par Windows / l'éditeur et ne se contourne pas.
 
@@ -74,5 +75,5 @@ sudo apt install gcc-mingw-w64-x86-64
 cargo build --release   # la cible est fixée dans .cargo/config.toml
 ```
 
-Le binaire est dans `target/x86_64-pc-windows-gnu/release/capt.exe`.
+Le binaire est dans `target/x86_64-pc-windows-gnu/release/ScreenApp.exe`.
 Sous Windows avec la chaîne MSVC, retire la section `[build]` de `.cargo/config.toml`.

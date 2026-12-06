@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const ACCENT: u32 = 0x00EB6325;
+const ACCENT: u32 = 0x00F65C8B;
 
 /// DC mémoire + DIB section, libérés au drop.
 struct Surface {
@@ -116,7 +116,7 @@ fn inside(r: &RECT, p: (i32, i32)) -> bool {
 pub fn select_region(img: &Image, annotate: bool) -> Option<Image> {
     unsafe {
         let hinst = GetModuleHandleW(null());
-        let class = wide("CaptOverlay");
+        let class = wide("ScreenAppOverlay");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_DBLCLKS,
@@ -159,7 +159,7 @@ pub fn select_region(img: &Image, annotate: bool) -> Option<Image> {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class.as_ptr(),
-            wide("Capt").as_ptr(),
+            wide("ScreenApp").as_ptr(),
             WS_POPUP,
             img.x, img.y, img.w, img.h,
             null_mut(), null_mut(), hinst, null(),
