@@ -73,7 +73,7 @@ impl Default for Config {
             image_dest: Dest::Catbox,
             auto_upload: false,
             file_dest: Dest::Catbox,
-            text_dest: Dest::PasteRs,
+            text_dest: Dest::Dpaste,
             imgur_id: String::new(),
             welcome_done: false,
             tray_hint_shown: false,
@@ -140,7 +140,8 @@ impl Config {
                 "image_dest" => c.image_dest = Dest::from_key(v),
                 "auto_upload" => c.auto_upload = v == "1",
                 "file_dest" => c.file_dest = Dest::from_key(v),
-                "text_dest" => c.text_dest = Dest::from_key(v),
+                // paste.rs refuse désormais les envois : on passe à dpaste.com.
+                "text_dest" => c.text_dest = if v == "pasters" { Dest::Dpaste } else { Dest::from_key(v) },
                 "imgur_client_id" => c.imgur_id = v.to_string(),
                 "welcome_done" => c.welcome_done = v == "1",
                 "tray_hint_shown" => c.tray_hint_shown = v == "1",

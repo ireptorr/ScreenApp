@@ -5,7 +5,7 @@ use crate::upload;
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 
 /// Dépôt public où sont publiés les installateurs.
-pub const REPO: &str = "ireptorr/capt";
+pub const REPO: &str = "ireptorr/ScreenApp";
 
 /// Réponse postée à la fenêtre principale (lParam = Box<Status>).
 pub const WM_UPDATE_STATUS: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 5;

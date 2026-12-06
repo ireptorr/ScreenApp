@@ -7,7 +7,7 @@ Outil de capture d'écran ultra léger pour Windows 10/11, inspiré de ShareX ma
 - La fenêtre de l'app n'existe que lorsqu'elle est ouverte : fermée, ScreenApp reste dans la zone de notification avec quelques Mo de RAM.
 - Rien à l'écran : juste une icône dans la zone de notification. 0 % de CPU au repos.
 
-<p align="center"><img src="https://github.com/ireptorr/capt/releases/latest/download/accueil.png" width="720"></p>
+<p align="center"><img src="https://github.com/ireptorr/ScreenApp/releases/latest/download/accueil.png" width="720"></p>
 
 ## Installation
 
@@ -19,7 +19,7 @@ Construire l'installateur (Linux) : `sudo apt install nsis`, puis `cd installer 
 ## Fenêtre de l'app
 
 Menu latéral : Accueil (captures en un clic), Capture (enregistrer sur le PC ou presse-papiers seul, dossier, outils de dessin, notifications, démarrage), Raccourcis (clique puis appuie sur la touche voulue), Envoi en ligne, Historique (dernières captures et liens), À propos.
-Fermer la fenêtre (croix) laisse ScreenApp active dans la zone de notification ; un clic sur l'icône la rouvre.
+Fermer la fenêtre (croix) laisse ScreenApp active dans la zone de notification ; un clic gauche sur l'icône lance une capture de zone, le clic droit > Ouvrir ScreenApp rouvre la fenêtre.
 
 ## Utilisation
 

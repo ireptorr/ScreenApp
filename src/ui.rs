@@ -156,6 +156,7 @@ struct Fonts {
     body: IDWriteTextFormat,
     body_bold: IDWriteTextFormat,
     small: IDWriteTextFormat,
+    small_line: IDWriteTextFormat,
     label: IDWriteTextFormat,
     key: IDWriteTextFormat,
     body_wrap: IDWriteTextFormat,
@@ -352,6 +353,13 @@ unsafe fn make_fonts(dw: &IDWriteFactory) -> Option<Fonts> {
         }
         Some(f)
     };
+    // Description : texte complet sur plusieurs lignes, aligné en haut (« … » seulement en dernier recours).
+    let mk_desc = |fam: PCWSTR, size: f32| -> Option<IDWriteTextFormat> {
+        let f = dw.CreateTextFormat(fam, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, loc).ok()?;
+        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        Some(f)
+    };
     // Paragraphe : retour à la ligne, aligné en haut.
     let mk_wrap = |fam: PCWSTR, size: f32| -> Option<IDWriteTextFormat> {
         let f = dw.CreateTextFormat(fam, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, loc).ok()?;
@@ -364,7 +372,8 @@ unsafe fn make_fonts(dw: &IDWriteFactory) -> Option<Fonts> {
         h2: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5)?,
         body: mk(ui, DWRITE_FONT_WEIGHT_NORMAL, 13.5)?,
         body_bold: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5)?,
-        small: mk(ui, DWRITE_FONT_WEIGHT_NORMAL, 12.0)?,
+        small: mk_desc(ui, 12.0)?,
+        small_line: mk(ui, DWRITE_FONT_WEIGHT_NORMAL, 12.0)?,
         label: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0)?,
         key: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0)?,
         body_wrap: mk_wrap(ui, 13.5)?,
@@ -391,7 +400,7 @@ unsafe fn destroy(hwnd: HWND) {
         config::update(|c| c.tray_hint_shown = true);
         crate::notify_always_info(
             "ScreenApp tourne toujours",
-            "Elle reste dans la zone de notification, en bas à droite (flèche ^). Clique sur l'icône pour rouvrir.",
+            "Elle reste dans la zone de notification, en bas à droite (flèche ^). Clic sur l'icône : capture. Clic droit > Ouvrir ScreenApp pour revenir ici.",
         );
     }
 }
@@ -681,7 +690,7 @@ unsafe fn draw_sidebar(p: &mut Painter, page: Page, c: &config::Config) {
     p.fill(R::new(SIDE_W - 1.0, 0.0, 1.0, WIN_H), 0.0, STROKE);
     p.logo(R::new(20.0, 24.0, 34.0, 34.0));
     p.left("ScreenApp", &p.f.brand, R::new(66.0, 22.0, 150.0, 22.0), TEXT);
-    p.left(concat!("v", env!("CARGO_PKG_VERSION")), &p.f.small, R::new(66.0, 42.0, 150.0, 18.0), SUBTLE);
+    p.left(concat!("v", env!("CARGO_PKG_VERSION")), &p.f.small_line, R::new(66.0, 42.0, 150.0, 18.0), SUBTLE);
 
     let items = [
         (Page::Home, IC_HOME, "Accueil"),
@@ -716,7 +725,7 @@ unsafe fn draw_sidebar(p: &mut Painter, page: Page, c: &config::Config) {
         p.stroke(ur, R_CTRL, ACCENT, 1.0);
         p.center(IC_UPLOAD, &p.f.icon, R::new(ur.x + 10.0, ur.y, 22.0, ur.h), ACCENT);
         p.left("Mise à jour", &p.f.body_bold, R::new(ur.x + 40.0, ur.y + 4.0, ur.w - 44.0, 20.0), TEXT);
-        p.left(&format!("Version {version} prête"), &p.f.small, R::new(ur.x + 40.0, ur.y + 22.0, ur.w - 44.0, 18.0), ACCENT);
+        p.left(&format!("Version {version} prête"), &p.f.small_line, R::new(ur.x + 40.0, ur.y + 22.0, ur.w - 44.0, 18.0), ACCENT);
     }
 
     // État en bas du menu.
@@ -780,7 +789,7 @@ unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
         }
         p.center(ic, &p.f.icon_big, R::new(row.x + 16.0, row.y, 28.0, rh), if hov { ACCENT } else { MUTED });
         p.left(title, &p.f.body_bold, R::new(row.x + 58.0, row.y + 9.0, row.w - 300.0, 20.0), TEXT);
-        p.left(desc, &p.f.small, R::new(row.x + 58.0, row.y + 29.0, row.w - 300.0, 18.0), MUTED);
+        p.left(desc, &p.f.small, R::new(row.x + 58.0, row.y + 29.0, row.w - 300.0, 26.0), MUTED);
         p.keycaps(R::new(row.x + row.w - 236.0, row.y, 220.0, rh), &key);
         if i < 3 {
             p.separator(row.x + 16.0, y + rh, row.w - 32.0);
@@ -797,7 +806,7 @@ unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
     p.center(if c.save { IC_FOLDER } else { IC_PASTE }, &p.f.icon_big, R::new(dr.x + 16.0, dr.y, 28.0, dr.h), MUTED);
     if c.save {
         p.left("Presse-papiers et dossier", &p.f.body_bold, R::new(dr.x + 58.0, dr.y + 10.0, dr.w - 200.0, 20.0), TEXT);
-        p.left(&c.folder, &p.f.small, R::new(dr.x + 58.0, dr.y + 30.0, dr.w - 200.0, 18.0), MUTED);
+        p.left(&c.folder, &p.f.small_line, R::new(dr.x + 58.0, dr.y + 30.0, dr.w - 200.0, 18.0), MUTED);
         p.button(R::new(dr.x + dr.w - 124.0, dr.y + 14.0, 108.0, 32.0), "Ouvrir", Some(IC_FOLDER), false, Act::OpenFolder);
     } else {
         p.left("Presse-papiers uniquement", &p.f.body_bold, R::new(dr.x + 58.0, dr.y + 10.0, dr.w - 200.0, 20.0), TEXT);
@@ -807,7 +816,7 @@ unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
     y += 60.0 + 16.0;
 
     if y + 20.0 < WIN_H {
-        p.left("Pendant la capture : 1 à 6 pour dessiner, S pour sélectionner, C pour copier une couleur.", &p.f.small, R::new(r.x, y, r.w, 20.0), SUBTLE);
+        p.left("Pendant la capture : 1 à 6 pour dessiner, S pour sélectionner, C pour copier une couleur.", &p.f.small, R::new(r.x, y, r.w, 36.0), SUBTLE);
     }
 }
 
@@ -822,14 +831,14 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
 
     let r1 = row(y);
     p.left("Enregistrer les captures sur ce PC", &p.f.body_bold, R::new(r1.x, r1.y + 8.0, r1.w - 80.0, 20.0), TEXT);
-    p.left("Désactivé : presse-papiers seulement, aucun fichier créé.", &p.f.small, R::new(r1.x, r1.y + 28.0, r1.w - 80.0, 20.0), MUTED);
+    p.left("Désactivé : presse-papiers seulement, aucun fichier créé.", &p.f.small, R::new(r1.x, r1.y + 28.0, r1.w - 80.0, 30.0), MUTED);
     p.toggle(R::new(r1.x + r1.w - 60.0, r1.y, 60.0, row_h), c.save, Act::ToggleSave);
     p.separator(r1.x, y + row_h, r1.w);
     y += row_h;
 
     let r2 = row(y);
     p.left("Dossier", &p.f.body_bold, R::new(r2.x, r2.y + 8.0, r2.w - 140.0, 20.0), if c.save { TEXT } else { MUTED });
-    p.left(&c.folder, &p.f.small, R::new(r2.x, r2.y + 28.0, r2.w - 140.0, 20.0), MUTED);
+    p.left(&c.folder, &p.f.small_line, R::new(r2.x, r2.y + 28.0, r2.w - 140.0, 20.0), MUTED);
     if c.save {
         p.button(R::new(r2.x + r2.w - 112.0, r2.y + 14.0, 112.0, 32.0), "Changer…", Some(IC_FOLDER), false, Act::ChangeFolder);
     }
@@ -844,7 +853,7 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
         Format::Bmp => "Sans compression, très lourd.",
     };
     let ctl_w = 3.0 * 54.0 + if c.format == Format::Jpg { 3.0 * 44.0 + 14.0 } else { 0.0 };
-    p.left(desc, &p.f.small, R::new(r3.x, r3.y + 28.0, r3.w - ctl_w - 24.0, 20.0), MUTED);
+    p.left(desc, &p.f.small, R::new(r3.x, r3.y + 28.0, r3.w - ctl_w - 24.0, 30.0), MUTED);
     // Contrôle segmenté.
     let seg_w = 54.0;
     let mut sx = r3.x + r3.w - 3.0 * seg_w;
@@ -873,7 +882,7 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
             let sel = c.jpeg_quality == q;
             p.fill(b, R_CTRL, if sel { ACCENT_SOFT } else if hov { CARD_HOVER } else { FIELD });
             p.stroke(b, R_CTRL, if sel { ACCENT } else { STROKE }, 1.0);
-            p.center(&format!("{q} %"), &p.f.small, b, if sel { ACCENT } else { MUTED });
+            p.center(&format!("{q} %"), &p.f.small_line, b, if sel { ACCENT } else { MUTED });
         }
     }
 
@@ -896,7 +905,7 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
         p.fill(t, R_CARD, if hov { CARD_HOVER } else { CARD });
         p.stroke(t, R_CARD, STROKE, 1.0);
         p.left(title, &p.f.body_bold, R::new(t.x + 16.0, t.y + 12.0, t.w - 84.0, 20.0), TEXT);
-        p.left(desc, &p.f.small, R::new(t.x + 16.0, t.y + 32.0, t.w - 84.0, 20.0), MUTED);
+        p.left(desc, &p.f.small, R::new(t.x + 16.0, t.y + 31.0, t.w - 84.0, 30.0), MUTED);
         p.toggle(R::new(t.x + t.w - 76.0, t.y, 60.0, th), on, a);
         // Toute la tuile est cliquable.
         p.hits.insert(0, (t, a));
@@ -917,7 +926,7 @@ unsafe fn draw_keys(p: &mut Painter, r: R, c: &config::Config, recording: Option
     ] {
         let row = R::new(card.x + 20.0, y, card.w - 40.0, rh);
         p.left(title, &p.f.body_bold, R::new(row.x, row.y + 8.0, row.w - 210.0, 20.0), TEXT);
-        p.left(desc, &p.f.small, R::new(row.x, row.y + 28.0, row.w - 210.0, 20.0), MUTED);
+        p.left(desc, &p.f.small, R::new(row.x, row.y + 28.0, row.w - 210.0, 30.0), MUTED);
         let rec = recording == Some(i);
         let slot = R::new(row.x + row.w - 190.0, row.y + 12.0, 190.0, 36.0);
         if rec {
@@ -976,7 +985,7 @@ unsafe fn draw_upload(
             Some((t, ok)) => (t.clone(), if *ok { GOOD } else { DANGER }),
             None => (desc.to_string(), MUTED),
         };
-        p.left(&status, &p.f.small, R::new(row.x + 52.0, row.y + 32.0, row.w - 52.0 - 290.0, 20.0), col);
+        p.left(&status, &p.f.small, R::new(row.x + 52.0, row.y + 30.0, row.w - 52.0 - 290.0, 30.0), col);
         let label = if i == 0 && *dest == Dest::None { "Aucun".to_string() } else { dest.name() };
         p.chip(R::new(row.x + row.w - 280.0, row.y + 14.0, 186.0, 34.0), &format!("{label}  ▾"), false, Act::PickDest(i));
         p.button(R::new(row.x + row.w - 84.0, row.y + 14.0, 84.0, 34.0), "Tester", None, false, Act::Test(i));
@@ -993,7 +1002,7 @@ unsafe fn draw_upload(
     p.fill(t, R_CARD, if hov { CARD_HOVER } else { CARD });
     p.stroke(t, R_CARD, STROKE, 1.0);
     p.left("Envoyer chaque capture automatiquement", &p.f.body_bold, R::new(t.x + 18.0, t.y + 8.0, t.w - 100.0, 20.0), TEXT);
-    p.left("Vers la destination « Images », le lien remplace l'image copiée.", &p.f.small, R::new(t.x + 18.0, t.y + 28.0, t.w - 100.0, 20.0), MUTED);
+    p.left("Vers la destination « Images », le lien remplace l'image copiée.", &p.f.small, R::new(t.x + 18.0, t.y + 28.0, t.w - 100.0, 30.0), MUTED);
     p.toggle(R::new(t.x + t.w - 76.0, t.y, 60.0, t.h), c.auto_upload, Act::ToggleAutoUpload);
     p.hits.insert(0, (t, Act::ToggleAutoUpload));
     y += 56.0 + 14.0;
@@ -1006,7 +1015,14 @@ unsafe fn draw_upload(
         p.stroke(field, R_CTRL, STROKE, 1.0);
         edit = Some(field.inset(12.0, 8.0));
         p.button(R::new(r.x + r.w - 150.0, y, 150.0, 34.0), "Créer un Client ID", Some(IC_LINK), false, Act::ImgurHelp);
-        y += 46.0;
+        y += 40.0;
+        p.left(
+            "Sur la page Imgur : connecte-toi, donne un nom (ex. ScreenApp), choisis « Anonymous usage without user authorization », mets https://imgur.com en callback et ton e-mail, valide, puis colle ici le Client ID affiché.",
+            &p.f.small,
+            R::new(r.x, y, r.w, 34.0),
+            MUTED,
+        );
+        y += 40.0;
     }
 
     // Hébergeurs personnalisés.
@@ -1040,13 +1056,13 @@ unsafe fn draw_upload(
             let chip = R::new(x, y, wdt, 32.0);
             p.fill(chip, R_CTRL, FIELD);
             p.stroke(chip, R_CTRL, STROKE, 1.0);
-            p.left(&label, &p.f.small, R::new(chip.x + 12.0, chip.y, chip.w - 40.0, chip.h), TEXT);
+            p.left(&label, &p.f.small_line, R::new(chip.x + 12.0, chip.y, chip.w - 40.0, chip.h), TEXT);
             let xr = R::new(chip.x + chip.w - 30.0, chip.y + 4.0, 24.0, 24.0);
             let hov = p.hit(xr, Act::RemoveCustom(i));
             if hov {
                 p.fill(xr, 4.0, CARD_HOVER);
             }
-            p.center("✕", &p.f.small, xr, if hov { DANGER } else { MUTED });
+            p.center("✕", &p.f.small_line, xr, if hov { DANGER } else { MUTED });
             x += wdt + 8.0;
         }
     }
@@ -1099,7 +1115,7 @@ unsafe fn draw_history(
         if !e.link.is_empty() {
             sub += &format!(" · {}", e.link);
         }
-        p.left(&sub, &p.f.small, R::new(tx, row.y + 28.0, tw, 18.0), if e.kind == "GIF" { ACCENT } else { MUTED });
+        p.left(&sub, &p.f.small_line, R::new(tx, row.y + 28.0, tw, 18.0), if e.kind == "GIF" { ACCENT } else { MUTED });
         let mut bx = row.x + row.w - 12.0;
         let by = row.y + (row.h - 32.0) / 2.0;
         let exists = !e.path.is_empty() && std::path::Path::new(&e.path).exists();
@@ -1130,7 +1146,7 @@ unsafe fn draw_about(p: &mut Painter, r: R) {
     p.left(
         &format!("Mémoire utilisée en ce moment : {mem:.1} Mo (moins quand cette fenêtre est fermée)."),
         &p.f.small,
-        R::new(card.x + 116.0, card.y + 84.0, card.w - 140.0, 20.0),
+        R::new(card.x + 116.0, card.y + 84.0, card.w - 140.0, 32.0),
         MUTED,
     );
     // Mises à jour.
@@ -1152,7 +1168,7 @@ unsafe fn draw_about(p: &mut Painter, r: R) {
         Status::Failed(e) => ("Vérification impossible".into(), e, Some(("Réessayer", Act::CheckUpdate, false))),
     };
     p.left(&title, &p.f.body_bold, R::new(uc.x + 72.0, uc.y + 16.0, uc.w - 240.0, 20.0), TEXT);
-    p.left(&desc, &p.f.small, R::new(uc.x + 72.0, uc.y + 38.0, uc.w - 240.0, 20.0), MUTED);
+    p.left(&desc, &p.f.small, R::new(uc.x + 72.0, uc.y + 36.0, uc.w - 240.0, 32.0), MUTED);
     if let Some((label, a, primary)) = button {
         p.button(R::new(uc.x + uc.w - 158.0, uc.y + 22.0, 140.0, 32.0), label, None, primary, a);
     }
@@ -1313,7 +1329,7 @@ unsafe fn act(a: Act) {
                 c.hk_window = d.hk_window;
             });
         }
-        Act::ImgurHelp => crate::open_url("https://api.imgur.com/oauth2/addclient"),
+        Act::ImgurHelp => crate::open_url("https://imgur.com/signin?redirect=https%3A%2F%2Fapi.imgur.com%2Foauth2%2Faddclient"),
         Act::PickDest(i) => pick_dest(hwnd, i),
         Act::Test(i) => crate::test_upload(kind_of(i)),
         Act::ToggleAutoUpload => config::update(|c| c.auto_upload = !c.auto_upload),
@@ -1327,7 +1343,7 @@ unsafe fn act(a: Act) {
                 crate::upload::remove_custom(&name);
                 let gone = Dest::Custom(name);
                 config::update(|c| {
-                    for (d, def) in [(&mut c.image_dest, Dest::Catbox), (&mut c.file_dest, Dest::Catbox), (&mut c.text_dest, Dest::PasteRs)] {
+                    for (d, def) in [(&mut c.image_dest, Dest::Catbox), (&mut c.file_dest, Dest::Catbox), (&mut c.text_dest, Dest::Dpaste)] {
                         if *d == gone {
                             *d = def;
                         }
@@ -1343,7 +1359,7 @@ unsafe fn act(a: Act) {
         Act::SendFile => {
             PostMessageW(main, WM_COMMAND, crate::CMD_SEND_FILE, 0);
         }
-        Act::GitHub => crate::open_url("https://github.com/ireptorr/capt"),
+        Act::GitHub => crate::open_url("https://github.com/ireptorr/ScreenApp"),
         Act::CheckUpdate => crate::check_update(),
         Act::InstallUpdate => crate::install_update(),
         Act::OpenLog => {

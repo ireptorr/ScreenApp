@@ -23,6 +23,7 @@ pub enum Dest {
     Catbox,
     Litterbox,
     PasteRs,
+    Dpaste,
     Custom(String),
 }
 
@@ -34,6 +35,7 @@ impl Dest {
             Dest::Catbox => "catbox".into(),
             Dest::Litterbox => "litterbox".into(),
             Dest::PasteRs => "pasters".into(),
+            Dest::Dpaste => "dpaste".into(),
             Dest::Custom(n) => format!("custom:{n}"),
         }
     }
@@ -43,6 +45,7 @@ impl Dest {
             "catbox" => Dest::Catbox,
             "litterbox" => Dest::Litterbox,
             "pasters" => Dest::PasteRs,
+            "dpaste" => Dest::Dpaste,
             _ => match k.strip_prefix("custom:") {
                 Some(n) => Dest::Custom(n.to_string()),
                 None => Dest::None,
@@ -56,6 +59,7 @@ impl Dest {
             Dest::Catbox => "Catbox".into(),
             Dest::Litterbox => "Litterbox (72 h)".into(),
             Dest::PasteRs => "paste.rs".into(),
+            Dest::Dpaste => "dpaste.com".into(),
             Dest::Custom(n) => n.clone(),
         }
     }
@@ -64,7 +68,7 @@ impl Dest {
         match kind {
             Kind::Image => vec![Dest::None, Dest::Catbox, Dest::Litterbox, Dest::Imgur],
             Kind::File => vec![Dest::Catbox, Dest::Litterbox],
-            Kind::Text => vec![Dest::PasteRs, Dest::Catbox],
+            Kind::Text => vec![Dest::Dpaste, Dest::PasteRs, Dest::Catbox],
         }
     }
 }
@@ -265,6 +269,18 @@ pub fn send(dest: &Dest, kind: Kind, file_name: &str, data: &[u8], imgur_id: &st
         Dest::PasteRs => {
             let (st, body) = request("POST", "https://paste.rs/", "Content-Type: text/plain; charset=utf-8\r\n", data)?;
             ok_link(st, body, "paste.rs")
+        }
+        Dest::Dpaste => {
+            // API publique de dpaste.com, sans compte : formulaire, réponse = lien. Gardé 30 jours.
+            let text = String::from_utf8_lossy(data);
+            let body = format!("content={}&syntax=text&expiry_days=30", urlencode(&text));
+            let (st, body) = request(
+                "POST",
+                "https://dpaste.com/api/v2/",
+                "Content-Type: application/x-www-form-urlencoded\r\n",
+                body.as_bytes(),
+            )?;
+            ok_link(st, body, "dpaste.com")
         }
         Dest::Imgur => {
             if imgur_id.is_empty() {

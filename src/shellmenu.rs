@@ -34,7 +34,7 @@ fn entries(imgur: bool) -> Vec<Dest> {
     if imgur {
         v.push(Dest::Imgur);
     }
-    v.push(Dest::PasteRs);
+    v.push(Dest::Dpaste);
     for c in upload::customs() {
         if c.kinds.iter().any(|k| matches!(k, Kind::File | Kind::Image)) {
             v.push(Dest::Custom(c.name.clone()));

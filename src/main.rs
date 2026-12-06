@@ -291,7 +291,7 @@ unsafe fn update_tip(nid: &mut NOTIFYICONDATAW) {
     copy_wide(
         &mut nid.szTip,
         &format!(
-            "ScreenApp\n{} : zone\n{} : écran entier",
+            "ScreenApp\nClic : capturer une zone\n{} : zone · {} : écran",
             config::hotkey_text(c.hk_region),
             config::hotkey_text(c.hk_full)
         ),
@@ -660,7 +660,7 @@ unsafe fn send_path(hwnd: HWND, dest: &str, path: &str) {
         let d = Dest::from_key(dest);
         let k = match d {
             Dest::Imgur => Kind::Image,
-            Dest::PasteRs => Kind::Text,
+            Dest::PasteRs | Dest::Dpaste => Kind::Text,
             _ if is_image => Kind::Image,
             _ => Kind::File,
         };
@@ -873,7 +873,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_TRAY => {
             match loword(lp as usize) {
-                WM_LBUTTONUP => ui::open(hwnd, None),
+                WM_LBUTTONUP => {
+                    // Clic gauche : capture de zone directe (la fenêtre s'ouvre par le clic droit).
+                    PostMessageW(hwnd, WM_COMMAND, CMD_REGION, 0);
+                }
                 WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
                 NIN_BALLOONUSERCLICK => {
                     if let Some(p) = CLICK_OPENS.with(|f| f.borrow().clone()) {

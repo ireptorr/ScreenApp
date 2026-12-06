@@ -5,7 +5,7 @@ RequestExecutionLevel user
 
 !define APP "ScreenApp"
 !ifndef VERSION
-  !define VERSION "0.6.0"
+  !define VERSION "0.6.1"
 !endif
 !define EXE "ScreenApp.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ScreenApp"
@@ -73,6 +73,13 @@ Section "ScreenApp (obligatoire)" SecMain
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 600
+
+  ; Nouvelle icône : on recrée le raccourci du Bureau s'il existe et on vide le cache d'icônes
+  ; de Windows, sinon la barre des tâches et l'Explorateur gardent l'ancienne.
+  IfFileExists "$DESKTOP\${APP}.lnk" 0 +2
+    CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\${EXE}" 0
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+  nsExec::Exec '"$SYSDIR\ie4uinit.exe" -show'
 SectionEnd
 
 Section "Raccourci sur le Bureau" SecDesktop
