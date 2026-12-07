@@ -1258,7 +1258,14 @@ pub fn test_page() -> Option<Page> {
 pub fn test_titlebar(main: HWND, dir: &std::path::Path) -> Vec<(bool, String, String)> {
     let mut out: Vec<(bool, String, String)> = Vec::new();
     let mut add = |ok: bool, what: &str, detail: String| out.push((ok, what.to_string(), detail));
+    // Mémoire réservée à chaque étape (repérer ce qui en garde après coup).
+    let steps = RefCell::new(String::new());
+    let note = |label: &str| {
+        let c = crate::mem_counters().2 as f32 / 1_048_576.0;
+        steps.borrow_mut().push_str(&format!("{label} {c:.1} · "));
+    };
     unsafe {
+        note("avant");
         open(main, Some(Page::Home));
         let Some(h) = with(|u| u.hwnd) else {
             add(false, "Barre de titre", "fenêtre non ouverte".into());
@@ -1273,6 +1280,7 @@ pub fn test_titlebar(main: HWND, dir: &std::path::Path) -> Vec<(bool, String, St
             }
         };
         save("fenetre-normale.png");
+        note("ouverte");
         let dpi = GetDpiForWindow(h).max(96);
         let s = dpi as f32 / 96.0;
         let mut wr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -1326,10 +1334,12 @@ pub fn test_titlebar(main: HWND, dir: &std::path::Path) -> Vec<(bool, String, St
         let hov = with(|u| u.cap_hover).unwrap_or(0);
         add(hov == 3, "Survol du bouton fermer", format!("bouton survolé : {hov}"));
         save("fenetre-survol-fermer.png");
+        note("survol fermer");
         let (mx, my) = screen(ww - 1.5 * CAP_W, CAP_H / 2.0);
         SetCursorPos(mx, my);
         pump(1500);
         save("fenetre-survol-agrandir.png");
+        note("survol agrandir");
 
         // Agrandir par le bouton : la page occupe toute la zone de travail de l'écran.
         let lp = ((my as u16 as isize) << 16) | (mx as u16 as isize);
@@ -1353,6 +1363,7 @@ pub fn test_titlebar(main: HWND, dir: &std::path::Path) -> Vec<(bool, String, St
             format!("agrandie : {}, page {}x{} à ({}, {}), zone de travail {}x{} à ({}, {})", if zoomed { "oui" } else { "non" }, rc.right, rc.bottom, o2.x, o2.y, wa.right - wa.left, wa.bottom - wa.top, wa.left, wa.top),
         );
         save("fenetre-agrandie.png");
+        note("agrandie");
         add(ht(o2.x + rc.right - 2, o2.y + 2) == HTCLOSE, "Agrandie : fermer dans le coin de l'écran", name(ht(o2.x + rc.right - 2, o2.y + 2)).into());
 
         // Double-clic sur la zone de déplacement : la fenêtre reprend sa taille.
@@ -1360,6 +1371,7 @@ pub fn test_titlebar(main: HWND, dir: &std::path::Path) -> Vec<(bool, String, St
         let lp = ((dy as u16 as isize) << 16) | (dx as u16 as isize);
         SendMessageW(h, WM_NCLBUTTONDBLCLK, HTCAPTION as usize, lp);
         pump(1000);
+        note("restaurée");
         add(IsZoomed(h) == 0, "Double-clic sur la barre : taille d'origine", if IsZoomed(h) == 0 { "restaurée".into() } else { "toujours agrandie".into() });
 
         // Plus petit que la taille de conception : refusé.
@@ -1373,6 +1385,7 @@ pub fn test_titlebar(main: HWND, dir: &std::path::Path) -> Vec<(bool, String, St
         let (vw, vh) = VIEW.with(|v| v.get());
         add((vw - (MIN_W + 60.0)).abs() < 2.0 && (vh - (MIN_H + 40.0)).abs() < 2.0, "Redimensionner : la page suit", format!("page {vw:.0}x{vh:.0} DIP (attendu {:.0}x{:.0})", MIN_W + 60.0, MIN_H + 40.0));
         save("fenetre-redimensionnee.png");
+        note("redimensionnée");
 
         // Fermer par le bouton.
         let (cx, cy) = (wr.right - (CAP_W / 2.0 * s) as i32 - frame_px(dpi).0, wr.top + (CAP_H / 2.0 * s) as i32);
@@ -1381,6 +1394,10 @@ pub fn test_titlebar(main: HWND, dir: &std::path::Path) -> Vec<(bool, String, St
         SendMessageW(h, WM_NCLBUTTONUP, HTCLOSE as usize, lp);
         pump(800);
         let closed = with(|u| u.hwnd).is_none();
+        crate::trim_memory();
+        pump(300);
+        note("fermée");
+        add(true, "Mémoire réservée pendant le test (Mo)", steps.borrow().trim_end_matches(" · ").to_string());
         add(closed, "Fermer (bouton)", if closed { "fenêtre fermée, ScreenApp reste dans la zone de notification".into() } else { "toujours ouverte".into() });
     }
     out
