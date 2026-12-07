@@ -61,7 +61,7 @@ jobs:
           New-Item -ItemType Directory -Force out | Out-Null
           $exe = "$env:LOCALAPPDATA\Programs\ScreenApp\ScreenApp.exe"
           $p = Start-Process $exe -ArgumentList '--selftest', "$PWD\out" -PassThru
-          if (-not $p.WaitForExit(240000)) { $p.Kill(); "ÉCHEC auto-test bloqué (tué après 240 s)" | Add-Content out\selftest.txt }
+          if (-not $p.WaitForExit(300000)) { $p.Kill(); "ÉCHEC auto-test bloqué (tué après 300 s)" | Add-Content out\selftest.txt }
           Get-Content out\selftest.txt -ErrorAction SilentlyContinue
       - name: Photos de chaque écran
         shell: pwsh
@@ -94,7 +94,7 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          $files = Get-ChildItem out\notification-*.png, out\overlay-*.png, out\ocr-*.png, out\shots\home-*-dark.png -ErrorAction SilentlyContinue
+          $files = Get-ChildItem out\fenetre-*.png, out\menu-*.png, out\shots\*-fr-*.png, out\shots\traymenu-en-dark.png, out\shots\home-en-dark.png -ErrorAction SilentlyContinue
           foreach ($f in $files) {
             "===PNG $($f.Name)==="
             [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))

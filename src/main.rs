@@ -57,7 +57,7 @@ pub const CMD_QUIT: usize = 14;
 pub const CMD_SETTINGS: usize = 15;
 pub const CMD_GIF: usize = 16;
 pub const CMD_HISTORY: usize = 17;
-const ID_SEND_LAST: usize = 20;
+pub const ID_SEND_LAST: usize = 20;
 pub const CMD_SEND_FILE: usize = 23;
 pub const CMD_UPLOAD_PAGE: usize = 24;
 pub const CMD_SEND_TEXT: usize = 25;
@@ -830,7 +830,7 @@ fn start_upload(hwnd: HWND, dest: Dest, kind: Kind, name: String, data: upload::
 }
 
 /// Destination effective pour un type (une image sans destination part sur Catbox).
-fn dest_for(kind: Kind) -> Dest {
+pub fn dest_for(kind: Kind) -> Dest {
     let c = cfg();
     match kind {
         Kind::Image if c.image_dest == Dest::None => Dest::Catbox,
@@ -1022,7 +1022,16 @@ pub fn import_sxcu(path: &std::path::Path) -> Result<String, String> {
     Ok(c.name)
 }
 
+/// Une capture attend d'être envoyée (menu de l'icône).
+pub fn has_last() -> bool {
+    LAST.with(|l| l.borrow().is_some())
+}
+
+/// Menu de l'icône : dessiné dans la DA de l'app ; celui de Windows ne sert que si Direct2D manque.
 unsafe fn show_menu(hwnd: HWND) {
+    if ui::tray_menu(hwnd) {
+        return;
+    }
     let c = cfg();
     let add = |menu: HMENU, id: usize, text: &str, flags: u32| {
         AppendMenuW(menu, MF_STRING | flags, id, wide(&i18n::tr(text)).as_ptr());
@@ -1115,6 +1124,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         hotkeys::WM_HOTKEY_HIT => {
             log::line(&format!("Raccourci {} reçu ({})", wp, if lp == 1 { "relâchement" } else { "appui" }));
+            // Menu de l'icône ouvert : il disparaît de l'écran avant la capture.
+            if ui::close_tray_menu() {
+                log::line("Menu de l'icône fermé avant la capture");
+            }
             // Raccourci pressé pendant une sélection : sortie de secours, on annule.
             if BUSY.with(|b| b.get()) && wp != 3 {
                 if overlay::cancel() {

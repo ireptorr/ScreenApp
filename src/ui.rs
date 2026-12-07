@@ -20,9 +20,14 @@ use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+mod tray;
+pub use tray::{close_tray_menu, tray_menu};
+#[allow(unused_imports)]
+pub use tray::{test_hover as test_tray_hover, test_is_open as test_tray_open, test_key as test_tray_key, test_open_at as test_tray_at, test_snap as test_tray_snap};
 
 // ---------- Direction artistique ----------
 
@@ -121,6 +126,12 @@ const LIGHT: Pal = Pal {
     dark: false,
 };
 
+/// Couleur au format de Windows (0x00BBGGRR).
+fn colorref(c: D2D1_COLOR_F) -> u32 {
+    let k = |v: f32| (v * 255.0).round() as u32;
+    k(c.b) << 16 | k(c.g) << 8 | k(c.r)
+}
+
 static LIGHT_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[allow(non_snake_case)]
@@ -141,6 +152,8 @@ pub fn apply_theme() {
             let dark: i32 = if light { 0 } else { 1 };
             DwmSetWindowAttribute(h, 20, &dark as *const i32 as _, 4);
             DwmSetWindowAttribute(h, 35, &P().bg_ref as *const u32 as _, 4);
+            let border = colorref(P().stroke);
+            DwmSetWindowAttribute(h, 34, &border as *const u32 as _, 4);
             with(|u| {
                 if !u.edit_brush.is_null() {
                     DeleteObject(u.edit_brush);
@@ -172,9 +185,30 @@ fn windows_light_mode() -> bool {
 const R_CTRL: f32 = 6.0; // rayon des contrôles
 const R_CARD: f32 = 8.0; // rayon des cartes
 
-const WIN_W: f32 = 900.0;
-const WIN_H: f32 = 600.0;
+// Taille de conception : la fenêtre ne descend pas en dessous, mais s'agrandit librement.
+const MIN_W: f32 = 900.0;
+const MIN_H: f32 = 600.0; // hauteur de la page, sous la bande du haut
 const SIDE_W: f32 = 228.0;
+// Barre de titre intégrée : la page est décalée de TOP, les boutons réduire / agrandir /
+// fermer occupent le coin haut droit, et le haut de la fenêtre sert à la déplacer.
+const TOP: f32 = 16.0;
+const CAP_W: f32 = 46.0;
+const CAP_H: f32 = 34.0;
+const DRAG_H: f32 = 64.0; // haut de la page (en dessous de TOP) qui déplace la fenêtre, hors éléments cliquables
+const MAX_CONTENT: f32 = 800.0; // largeur maximale des pages, fenêtre agrandie
+
+thread_local! {
+    /// Taille de la page au dernier dessin (DIP, sous la bande du haut).
+    static VIEW: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((MIN_W, MIN_H)) };
+}
+
+fn win_w() -> f32 {
+    VIEW.with(|v| v.get().0)
+}
+
+fn win_h() -> f32 {
+    VIEW.with(|v| v.get().1)
+}
 
 // Glyphes des polices d'icônes Windows (Segoe Fluent Icons / Segoe MDL2 Assets).
 const IC_HOME: &str = "\u{E80F}";
@@ -259,6 +293,7 @@ enum Act {
     LogCopy,
     LogFolder,
     LogClear,
+    TrayPick(u8), // menu de l'icône : élément n
 }
 
 fn log_path() -> std::path::PathBuf {
@@ -274,7 +309,7 @@ unsafe fn draw_log(p: &mut Painter, r: R, lines: &[String], scroll: usize) {
     p.button(R::new(r.x, 26.0, 104.0, 34.0), "Retour", Some(IC_BACK), false, Act::LogBack);
     p.left("Journal d'erreurs", &p.f.title, R::new(r.x + 120.0, 20.0, r.w - 120.0, 32.0), P().text);
     p.left(&log_path().to_string_lossy(), &p.f.small_line, R::new(r.x + 120.0, 52.0, r.w - 120.0, 18.0), P().muted);
-    let card = R::new(r.x, 84.0, r.w, WIN_H - 84.0 - 72.0);
+    let card = R::new(r.x, 84.0, r.w, win_h() - 84.0 - 72.0);
     p.fill(card, R_CARD, P().sidebar);
     p.stroke(card, R_CARD, P().stroke, 1.0);
     let inner = card.inset(16.0, 12.0);
@@ -290,7 +325,7 @@ unsafe fn draw_log(p: &mut Painter, r: R, lines: &[String], scroll: usize) {
             p.rt.PopAxisAlignedClip();
         }
     }
-    let by = WIN_H - 56.0;
+    let by = win_h() - 56.0;
     p.button(R::new(r.x, by, 112.0, 36.0), "Copier", Some(IC_COPY), true, Act::LogCopy);
     p.button(R::new(r.x + 120.0, by, 170.0, 36.0), "Ouvrir le dossier", Some(IC_FOLDER), false, Act::LogFolder);
     p.button(R::new(r.x + 298.0, by, 100.0, 36.0), "Effacer", None, false, Act::LogClear);
@@ -346,7 +381,7 @@ impl Viewer {
 unsafe fn draw_viewer(p: &mut Painter, v: &mut Viewer, dpi: f32) {
     v.s = dpi / 96.0;
     let x0 = SIDE_W + 24.0;
-    let wdt = WIN_W - SIDE_W - 48.0;
+    let wdt = win_w() - SIDE_W - 48.0;
     // En-tête : retour, nom, zoom.
     p.button(R::new(x0, 20.0, 104.0, 34.0), "Retour", Some(IC_BACK), false, Act::ViewBack);
     let name = std::path::Path::new(&v.entry.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -354,7 +389,7 @@ unsafe fn draw_viewer(p: &mut Painter, v: &mut Viewer, dpi: f32) {
     let tw = wdt - 120.0;
     p.left(&name, &p.f.body_bold, R::new(tx, 18.0, tw, 20.0), P().text);
     p.left(&format!("{} × {} · {} · {}", v.img.w, v.img.h, v.format.ext().to_uppercase(), v.entry.when), &p.f.small_line, R::new(tx, 38.0, tw, 18.0), P().muted);
-    v.canvas = R::new(x0, 70.0, wdt, WIN_H - 70.0 - 56.0 - 50.0);
+    v.canvas = R::new(x0, 70.0, wdt, win_h() - 70.0 - 56.0 - 50.0);
     let k = v.scale();
     // Zoom sous l'image, à droite ; l'aide à gauche.
     let zy = v.canvas.y + v.canvas.h + 8.0;
@@ -407,7 +442,7 @@ unsafe fn draw_viewer(p: &mut Painter, v: &mut Viewer, dpi: f32) {
     v.k = k;
 
     // Actions.
-    let by = WIN_H - 56.0;
+    let by = win_h() - 56.0;
     p.button(R::new(x0, by, 124.0, 36.0), "Modifier", Some(IC_EDIT), true, Act::ViewEdit);
     p.button(R::new(x0 + 132.0, by, 112.0, 36.0), "Copier", Some(IC_COPY), false, Act::ViewCopy);
     p.button(R::new(x0 + 252.0, by, 112.0, 36.0), "Dossier", Some(IC_FOLDER), false, Act::ViewFolder);
@@ -526,13 +561,13 @@ fn menu_rect(m: &Menu) -> R {
     let h = m.items.len() as f32 * MENU_ROW + 8.0 + 9.0;
     let x = (m.anchor.x + m.anchor.w - wdt).max(SIDE_W + 8.0);
     let below = m.anchor.y + m.anchor.h + 6.0;
-    let y = if below + h <= WIN_H - 8.0 { below } else { (m.anchor.y - 6.0 - h).max(8.0) };
+    let y = if below + h <= win_h() - 8.0 { below } else { (m.anchor.y - 6.0 - h).max(8.0) };
     R::new(x, y, wdt, h)
 }
 
 unsafe fn draw_menu(p: &mut Painter, m: &Menu) {
     // Tout clic hors de la liste la referme.
-    p.hit(R::new(0.0, 0.0, WIN_W, WIN_H), Act::MenuClose);
+    p.hit(R::new(0.0, -TOP, win_w(), win_h() + TOP), Act::MenuClose);
     let r = menu_rect(m);
     p.fill(R::new(r.x, r.y + 4.0, r.w, r.h), R_CARD, D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.28 });
     p.fill(r, R_CARD, P().card);
@@ -598,6 +633,7 @@ struct Fonts {
     small_wrap: IDWriteTextFormat,
     icon: IDWriteTextFormat,
     icon_big: IDWriteTextFormat,
+    caption: IDWriteTextFormat,
     brand: IDWriteTextFormat,
     mono: IDWriteTextFormat,
 }
@@ -626,6 +662,8 @@ struct Ui {
     viewer: Option<Viewer>,
     log: Option<(Vec<String>, usize)>,
     tour: usize, // étape de la visite guidée (premier lancement) // journal affiché : lignes, lignes masquées en bas
+    cap_hover: u8, // bouton de la barre de titre survolé : 1 réduire, 2 agrandir, 3 fermer
+    cap_down: u8,  // bouton enfoncé
 }
 
 thread_local! {
@@ -650,7 +688,8 @@ pub fn open(main: HWND, page: Option<Page>) {
             if let Some(p) = page {
                 with(|u| u.page = p);
             }
-            ShowWindow(h, SW_RESTORE);
+            // Réduite : on la rouvre ; agrandie : elle le reste.
+            ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
             SetForegroundWindow(h);
             InvalidateRect(h, null(), 0);
         }
@@ -686,7 +725,9 @@ pub fn open(main: HWND, page: Option<Page>) {
             return;
         };
 
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        // Cadre complet de Windows (bords, Snap, agrandir, ombre) ; sa barre de titre est retirée
+        // dans WM_NCCALCSIZE et redessinée par l'app.
+        let style = WS_OVERLAPPEDWINDOW;
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -704,10 +745,13 @@ pub fn open(main: HWND, page: Option<Page>) {
         if hwnd.is_null() {
             return;
         }
-        // Barre de titre sombre, assortie au fond (Windows 10 20H1+ / 11).
+        // Bordure et menu système sombres, assortis au fond (Windows 10 20H1+ / 11).
         let dark: i32 = P().dark as i32;
         DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as _, 4);
         DwmSetWindowAttribute(hwnd, 35, &P().bg_ref as *const u32 as _, 4);
+        // Windows 11 : liseré de la fenêtre à la couleur des bordures de l'app.
+        let border = colorref(P().stroke);
+        DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as _, 4);
 
         windows_sys::Win32::UI::Shell::DragAcceptFiles(hwnd, 1);
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
@@ -737,6 +781,8 @@ pub fn open(main: HWND, page: Option<Page>) {
                 viewer: None,
                 log: None,
                 tour: 0,
+                cap_hover: 0,
+                cap_down: 0,
             })
         });
         let _ = welcome;
@@ -747,21 +793,126 @@ pub fn open(main: HWND, page: Option<Page>) {
     }
 }
 
+/// Épaisseur des bords de redimensionnement (invisibles sur Windows 10/11), en pixels.
+unsafe fn frame_px(dpi: u32) -> (i32, i32) {
+    let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+    (GetSystemMetricsForDpi(SM_CXFRAME, dpi) + pad, GetSystemMetricsForDpi(SM_CYFRAME, dpi) + pad)
+}
+
+/// Taille minimale de la fenêtre (pixels) : la page de conception, plus les bords gauche,
+/// droit et bas. En haut il n'y a plus de bord : la barre de titre est dessinée par l'app.
+unsafe fn min_window_size(dpi: u32) -> (i32, i32) {
+    let s = dpi as f32 / 96.0;
+    let (fx, fy) = frame_px(dpi);
+    ((MIN_W * s).ceil() as i32 + 2 * fx, ((MIN_H + TOP) * s).ceil() as i32 + fy)
+}
+
 unsafe fn size_window(hwnd: HWND, dpi: f32, center: bool) {
-    let s = dpi / 96.0;
-    let mut r = RECT { left: 0, top: 0, right: (WIN_W * s) as i32, bottom: (WIN_H * s) as i32 };
-    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-    AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi as u32);
-    let (ww, wh) = (r.right - r.left, r.bottom - r.top);
+    let (ww, wh) = min_window_size(dpi as u32);
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
     if center {
         let mut wa = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as _, 0);
         let x = wa.left + ((wa.right - wa.left) - ww) / 2;
         let y = wa.top + ((wa.bottom - wa.top) - wh) / 2;
-        SetWindowPos(hwnd, null_mut(), x, y, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(hwnd, null_mut(), x, y, ww, wh, flags);
     } else {
-        SetWindowPos(hwnd, null_mut(), 0, 0, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+        SetWindowPos(hwnd, null_mut(), 0, 0, ww, wh, flags | SWP_NOMOVE);
     }
+}
+
+/// Barre des tâches masquée automatiquement sur ce bord du moniteur ?
+unsafe fn autohide_taskbar(mon: RECT, edge: u32) -> bool {
+    use windows_sys::Win32::UI::Shell::{SHAppBarMessage, ABM_GETAUTOHIDEBAREX, APPBARDATA};
+    let mut d: APPBARDATA = std::mem::zeroed();
+    d.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
+    d.uEdge = edge;
+    d.rc = mon;
+    SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut d) != 0
+}
+
+/// Zone client : toute la fenêtre sauf les bords gauche, droit et bas (la barre de titre native
+/// disparaît, l'ombre, les coins arrondis, le redimensionnement et Snap restent ceux de Windows).
+unsafe fn nc_calc_size(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let p = &mut *(lp as *mut NCCALCSIZE_PARAMS);
+    let top = p.rgrc[0].top;
+    let r = DefWindowProcW(hwnd, WM_NCCALCSIZE, wp, lp);
+    if r != 0 {
+        return r;
+    }
+    p.rgrc[0].top = top;
+    if IsZoomed(hwnd) != 0 {
+        // Agrandie, la fenêtre déborde de l'écran de l'épaisseur du bord : on la recale en haut.
+        p.rgrc[0].top += frame_px(GetDpiForWindow(hwnd).max(96)).1;
+        // Barre des tâches masquée : on laisse 2 pixels libres sur son bord, sinon Windows
+        // prend la fenêtre pour un plein écran et la barre ne réapparaît plus à la souris.
+        use windows_sys::Win32::UI::Shell::{SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA};
+        let mut d: APPBARDATA = std::mem::zeroed();
+        d.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
+        if SHAppBarMessage(ABM_GETSTATE, &mut d) as u32 & ABS_AUTOHIDE != 0 {
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(mon, &mut mi) != 0 {
+                let m = mi.rcMonitor;
+                let c = &mut p.rgrc[0];
+                if autohide_taskbar(m, ABE_TOP) {
+                    c.top += 2;
+                } else if autohide_taskbar(m, ABE_BOTTOM) {
+                    c.bottom -= 2;
+                } else if autohide_taskbar(m, ABE_LEFT) {
+                    c.left += 2;
+                } else if autohide_taskbar(m, ABE_RIGHT) {
+                    c.right -= 2;
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Bouton de la barre de titre (1 réduire, 2 agrandir, 3 fermer) selon le code de WM_NCHITTEST.
+fn cap_button(ht: u32) -> u8 {
+    match ht {
+        HTMINBUTTON => 1,
+        HTMAXBUTTON => 2,
+        HTCLOSE => 3,
+        _ => 0,
+    }
+}
+
+/// Que fait la souris en ce point de la zone client : bord du haut, boutons, déplacement ou page.
+/// Renvoyer HTMAXBUTTON sur le bouton agrandir affiche aussi les dispositions Snap de Windows 11.
+unsafe fn caption_hit(hwnd: HWND, pt: POINT) -> u32 {
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let s = dpi as f32 / 96.0;
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetClientRect(hwnd, &mut rc);
+    if IsZoomed(hwnd) == 0 {
+        let (fx, fy) = frame_px(dpi);
+        if pt.y < fy {
+            return if pt.x < 2 * fx {
+                HTTOPLEFT
+            } else if pt.x >= rc.right - 2 * fx {
+                HTTOPRIGHT
+            } else {
+                HTTOP
+            };
+        }
+    }
+    let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
+    let ww = rc.right as f32 / s;
+    let x0 = ww - 3.0 * CAP_W;
+    if y < CAP_H && x >= x0 {
+        return [HTMINBUTTON, HTMAXBUTTON, HTCLOSE][(((x - x0) / CAP_W) as usize).min(2)];
+    }
+    if y < TOP + DRAG_H {
+        let over = with(|u| u.hits.iter().any(|(r, _)| r.contains(x, y - TOP))).unwrap_or(false);
+        if !over {
+            return HTCAPTION;
+        }
+    }
+    HTCLIENT
 }
 
 unsafe fn make_fonts(dw: &IDWriteFactory) -> Option<Fonts> {
@@ -824,6 +975,7 @@ unsafe fn make_fonts(dw: &IDWriteFactory) -> Option<Fonts> {
         small_wrap: mk_wrap(ui, 12.0)?,
         icon: mk(icon, DWRITE_FONT_WEIGHT_NORMAL, 16.0)?,
         icon_big: mk(icon, DWRITE_FONT_WEIGHT_NORMAL, 20.0)?,
+        caption: mk(icon, DWRITE_FONT_WEIGHT_NORMAL, 10.0)?,
         brand: mk(disp, DWRITE_FONT_WEIGHT_SEMI_BOLD, 17.0)?,
         mono: {
             // Journal : police à chasse fixe, lignes longues repliées, les plus récentes collées en bas.
@@ -858,6 +1010,24 @@ unsafe fn destroy(hwnd: HWND) {
 }
 
 // ---------- Dessin ----------
+
+/// Largeur réelle d'un texte traduit (DirectWrite), en DIP.
+unsafe fn measure_text(s: &str, fmt: &IDWriteTextFormat) -> f32 {
+    let Ok(fac) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else {
+        return s.chars().count() as f32 * 7.0;
+    };
+    match fac.CreateTextLayout(&w(&crate::i18n::tr(s)), fmt, 10000.0, 100.0) {
+        Ok(l) => {
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if l.GetMetrics(&mut m).is_ok() {
+                m.widthIncludingTrailingWhitespace
+            } else {
+                s.chars().count() as f32 * 7.0
+            }
+        }
+        Err(_) => s.chars().count() as f32 * 7.0,
+    }
+}
 
 struct Painter<'a> {
     rt: &'a ID2D1HwndRenderTarget,
@@ -981,20 +1151,7 @@ impl Painter<'_> {
 
     /// Largeur réelle d'un texte (DirectWrite), pour centrer et ajuster.
     unsafe fn measure(&self, s: &str, fmt: &IDWriteTextFormat) -> f32 {
-        let Ok(fac) = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) else {
-            return s.chars().count() as f32 * 7.0;
-        };
-        match fac.CreateTextLayout(&w(&crate::i18n::tr(s)), fmt, 10000.0, 100.0) {
-            Ok(l) => {
-                let mut m = DWRITE_TEXT_METRICS::default();
-                if l.GetMetrics(&mut m).is_ok() {
-                    m.widthIncludingTrailingWhitespace
-                } else {
-                    s.chars().count() as f32 * 7.0
-                }
-            }
-            Err(_) => s.chars().count() as f32 * 7.0,
-        }
+        measure_text(s, fmt)
     }
 
     /// Image BGRA ajustée dans r (proportions gardées, centrée).
@@ -1091,6 +1248,161 @@ pub fn test_open(main: HWND, page: Page, viewer: bool) {
     }
 }
 
+/// Test automatique : page affichée (None si la fenêtre est fermée).
+pub fn test_page() -> Option<Page> {
+    with(|u| u.page)
+}
+
+/// Test automatique de la barre de titre : zones de la souris, survol, agrandir par le bouton,
+/// restaurer par double-clic, taille minimale, fermer. Photos fenetre-*.png dans `dir`.
+pub fn test_titlebar(main: HWND, dir: &std::path::Path) -> Vec<(bool, String, String)> {
+    let mut out: Vec<(bool, String, String)> = Vec::new();
+    let mut add = |ok: bool, what: &str, detail: String| out.push((ok, what.to_string(), detail));
+    // Mémoire réservée à chaque étape (repérer ce qui en garde après coup).
+    let steps = RefCell::new(String::new());
+    let note = |label: &str| {
+        let c = crate::mem_counters().2 as f32 / 1_048_576.0;
+        steps.borrow_mut().push_str(&format!("{label} {c:.1} · "));
+    };
+    unsafe {
+        note("avant");
+        open(main, Some(Page::Home));
+        let Some(h) = with(|u| u.hwnd) else {
+            add(false, "Barre de titre", "fenêtre non ouverte".into());
+            return out;
+        };
+        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetCursorPos(0, 0);
+        pump(700);
+        let save = |name: &str| {
+            if let Some(png) = snap_window(h).and_then(|i| crate::output::encode_png(&i)) {
+                let _ = std::fs::write(dir.join(name), png);
+            }
+        };
+        save("fenetre-normale.png");
+        note("ouverte");
+        let dpi = GetDpiForWindow(h).max(96);
+        let s = dpi as f32 / 96.0;
+        let mut wr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        GetWindowRect(h, &mut wr);
+        let mut o = POINT { x: 0, y: 0 };
+        ClientToScreen(h, &mut o);
+        let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        GetClientRect(h, &mut rc);
+        add(o.y == wr.top, "Barre de titre de Windows retirée", format!("haut de la page à {} px, haut de la fenêtre à {} px, page {}x{}", o.y, wr.top, rc.right, rc.bottom));
+        let (mw, mh) = min_window_size(dpi);
+        add(wr.right - wr.left == mw && wr.bottom - wr.top == mh, "Taille d'ouverture", format!("{}x{} (attendu {mw}x{mh})", wr.right - wr.left, wr.bottom - wr.top));
+
+        let ht = |x: i32, y: i32| -> u32 { SendMessageW(h, WM_NCHITTEST, 0, ((y as u16 as isize) << 16) | (x as u16 as isize)) as u32 };
+        let at = |xd: f32, yd: f32| ht(o.x + (xd * s) as i32, o.y + (yd * s) as i32);
+        let ww = rc.right as f32 / s;
+        let name = |c: u32| match c {
+            HTCLIENT => "page",
+            HTCAPTION => "déplacement",
+            HTMINBUTTON => "réduire",
+            HTMAXBUTTON => "agrandir",
+            HTCLOSE => "fermer",
+            HTTOP => "bord haut",
+            HTTOPLEFT => "coin haut gauche",
+            HTTOPRIGHT => "coin haut droit",
+            HTBOTTOM => "bord bas",
+            HTRIGHT => "bord droit",
+            HTLEFT => "bord gauche",
+            _ => "autre",
+        };
+        let checks: [(&str, u32, u32); 10] = [
+            ("Bouton fermer", at(ww - CAP_W / 2.0, CAP_H / 2.0), HTCLOSE),
+            ("Bouton agrandir (dispositions Snap)", at(ww - 1.5 * CAP_W, CAP_H / 2.0), HTMAXBUTTON),
+            ("Bouton réduire", at(ww - 2.5 * CAP_W, CAP_H / 2.0), HTMINBUTTON),
+            ("Glisser par le haut de la page", at(SIDE_W + 200.0, TOP + 6.0), HTCAPTION),
+            ("Glisser par le titre de la page", at(SIDE_W + 60.0, TOP + 46.0), HTCAPTION),
+            ("Glisser par le logo", at(36.0, TOP + 40.0), HTCAPTION),
+            ("Menu latéral cliquable", at(100.0, TOP + 106.0), HTCLIENT),
+            ("Bord du haut (redimensionner)", ht(o.x + rc.right / 2, wr.top + 1), HTTOP),
+            ("Bord du bas (redimensionner)", ht(o.x + rc.right / 2, wr.bottom - 2), HTBOTTOM),
+            ("Bord droit (redimensionner)", ht(wr.right - 2, o.y + rc.bottom / 2), HTRIGHT),
+        ];
+        for (what, got, want) in checks {
+            add(got == want, what, format!("{} (attendu : {})", name(got), name(want)));
+        }
+
+        // Survol réel des boutons (souris déplacée dessus).
+        let screen = |xd: f32, yd: f32| (o.x + (xd * s) as i32, o.y + (yd * s) as i32);
+        let (cx, cy) = screen(ww - CAP_W / 2.0, CAP_H / 2.0);
+        SetCursorPos(cx, cy);
+        pump(500);
+        let hov = with(|u| u.cap_hover).unwrap_or(0);
+        add(hov == 3, "Survol du bouton fermer", format!("bouton survolé : {hov}"));
+        save("fenetre-survol-fermer.png");
+        note("survol fermer");
+        let (mx, my) = screen(ww - 1.5 * CAP_W, CAP_H / 2.0);
+        SetCursorPos(mx, my);
+        pump(1500);
+        save("fenetre-survol-agrandir.png");
+        note("survol agrandir");
+
+        // Agrandir par le bouton : la page occupe toute la zone de travail de l'écran.
+        let lp = ((my as u16 as isize) << 16) | (mx as u16 as isize);
+        SendMessageW(h, WM_NCLBUTTONDOWN, HTMAXBUTTON as usize, lp);
+        SendMessageW(h, WM_NCLBUTTONUP, HTMAXBUTTON as usize, lp);
+        SetCursorPos(0, 0);
+        pump(1200);
+        let zoomed = IsZoomed(h) != 0;
+        let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(mon, &mut mi);
+        let wa = mi.rcWork;
+        let mut o2 = POINT { x: 0, y: 0 };
+        ClientToScreen(h, &mut o2);
+        GetClientRect(h, &mut rc);
+        let fits = o2.x == wa.left && o2.y == wa.top && rc.right == wa.right - wa.left && rc.bottom == wa.bottom - wa.top;
+        add(
+            zoomed && fits,
+            "Agrandir (bouton)",
+            format!("agrandie : {}, page {}x{} à ({}, {}), zone de travail {}x{} à ({}, {})", if zoomed { "oui" } else { "non" }, rc.right, rc.bottom, o2.x, o2.y, wa.right - wa.left, wa.bottom - wa.top, wa.left, wa.top),
+        );
+        save("fenetre-agrandie.png");
+        note("agrandie");
+        add(ht(o2.x + rc.right - 2, o2.y + 2) == HTCLOSE, "Agrandie : fermer dans le coin de l'écran", name(ht(o2.x + rc.right - 2, o2.y + 2)).into());
+
+        // Double-clic sur la zone de déplacement : la fenêtre reprend sa taille.
+        let (dx, dy) = (o2.x + ((SIDE_W + 200.0) * s) as i32, o2.y + ((TOP + 6.0) * s) as i32);
+        let lp = ((dy as u16 as isize) << 16) | (dx as u16 as isize);
+        SendMessageW(h, WM_NCLBUTTONDBLCLK, HTCAPTION as usize, lp);
+        pump(1000);
+        note("restaurée");
+        add(IsZoomed(h) == 0, "Double-clic sur la barre : taille d'origine", if IsZoomed(h) == 0 { "restaurée".into() } else { "toujours agrandie".into() });
+
+        // Plus petit que la taille de conception : refusé.
+        SetWindowPos(h, null_mut(), 0, 0, 300, 200, SWP_NOMOVE | SWP_NOZORDER);
+        pump(300);
+        GetWindowRect(h, &mut wr);
+        add(wr.right - wr.left >= mw && wr.bottom - wr.top >= mh, "Taille minimale", format!("{}x{} demandé 300x200", wr.right - wr.left, wr.bottom - wr.top));
+        // Plus grande à la main : la page suit.
+        SetWindowPos(h, null_mut(), 0, 0, mw + (60.0 * s) as i32, mh + (40.0 * s) as i32, SWP_NOMOVE | SWP_NOZORDER);
+        pump(600);
+        let (vw, vh) = VIEW.with(|v| v.get());
+        add((vw - (MIN_W + 60.0)).abs() < 2.0 && (vh - (MIN_H + 40.0)).abs() < 2.0, "Redimensionner : la page suit", format!("page {vw:.0}x{vh:.0} DIP (attendu {:.0}x{:.0})", MIN_W + 60.0, MIN_H + 40.0));
+        save("fenetre-redimensionnee.png");
+        note("redimensionnée");
+
+        // Fermer par le bouton.
+        let (cx, cy) = (wr.right - (CAP_W / 2.0 * s) as i32 - frame_px(dpi).0, wr.top + (CAP_H / 2.0 * s) as i32);
+        let lp = ((cy as u16 as isize) << 16) | (cx as u16 as isize);
+        SendMessageW(h, WM_NCLBUTTONDOWN, HTCLOSE as usize, lp);
+        SendMessageW(h, WM_NCLBUTTONUP, HTCLOSE as usize, lp);
+        pump(800);
+        let closed = with(|u| u.hwnd).is_none();
+        crate::trim_memory();
+        pump(300);
+        note("fermée");
+        add(true, "Mémoire réservée pendant le test (Mo)", steps.borrow().trim_end_matches(" · ").to_string());
+        add(closed, "Fermer (bouton)", if closed { "fenêtre fermée, ScreenApp reste dans la zone de notification".into() } else { "toujours ouverte".into() });
+    }
+    out
+}
+
 /// Test automatique : ferme la fenêtre (tout est libéré).
 pub fn test_close() {
     if let Some(h) = with(|u| u.hwnd) {
@@ -1132,13 +1444,24 @@ unsafe fn render(u: &mut Ui) {
     let Some(rt) = ensure_target(u) else { return };
     let c = config::get();
     let mut hits = Vec::new();
+    let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetClientRect(u.hwnd, &mut rc);
+    let s = u.dpi / 96.0;
+    let (ww, wh) = (rc.right as f32 / s, rc.bottom as f32 / s);
+    VIEW.with(|v| v.set((ww.max(1.0), (wh - TOP).max(1.0))));
     rt.BeginDraw();
     rt.Clear(Some(&P().bg));
+    // Toute la page est décalée sous la bande du haut ; zones cliquables en coordonnées de page.
+    rt.SetTransform(&windows::Foundation::Numerics::Matrix3x2::translation(0.0, TOP));
     {
         MARKS.with(|m| m.borrow_mut().clear());
         let mut p = Painter { rt: &rt, f: &u.fonts, hits: &mut hits, hover: u.hover };
         draw_sidebar(&mut p, u.page, &c);
-        let content = R::new(SIDE_W + 40.0, 0.0, WIN_W - SIDE_W - 80.0, WIN_H);
+        // Fenêtre agrandie : les pages gardent une largeur lisible, centrées à droite du menu.
+        let avail = win_w() - SIDE_W - 80.0;
+        let cw = avail.min(MAX_CONTENT);
+        let content = R::new(SIDE_W + 40.0 + ((avail - cw) / 2.0).floor(), 0.0, cw, win_h());
+        let wide = R::new(SIDE_W + 40.0, 0.0, avail, win_h());
         u.edit_rect = None;
         match u.page {
             Page::Home => draw_home(&mut p, content, &c),
@@ -1166,7 +1489,7 @@ unsafe fn render(u: &mut Ui) {
             }
             Page::About if u.log.is_some() => {
                 if let Some((lines, scroll)) = &u.log {
-                    draw_log(&mut p, content, lines, *scroll);
+                    draw_log(&mut p, wide, lines, *scroll);
                 }
             }
             Page::About => draw_about(&mut p, content),
@@ -1182,10 +1505,44 @@ unsafe fn render(u: &mut Ui) {
             }
         }
     }
+    rt.SetTransform(&windows::Foundation::Numerics::Matrix3x2::identity());
+    {
+        let mut none = Vec::new();
+        let p = Painter { rt: &rt, f: &u.fonts, hits: &mut none, hover: None };
+        let active = GetForegroundWindow() == u.hwnd;
+        draw_caption(&p, ww, u.cap_hover, u.cap_down, IsZoomed(u.hwnd) != 0, active);
+    }
     if rt.EndDraw(None, None).is_err() {
         u.rt = None; // périphérique perdu : on recrée au prochain dessin
     }
     u.hits = hits;
+}
+
+/// Boutons réduire / agrandir / fermer, en haut à droite : glyphes discrets, pastille au survol
+/// (rouge pour fermer). Leur zone touche le coin de l'écran quand la fenêtre est agrandie.
+unsafe fn draw_caption(p: &Painter, ww: f32, hover: u8, down: u8, maximized: bool, active: bool) {
+    let x0 = ww - 3.0 * CAP_W;
+    let glyphs = ["\u{E921}", if maximized { "\u{E923}" } else { "\u{E922}" }, "\u{E8BB}"];
+    for (i, g) in glyphs.into_iter().enumerate() {
+        let b = (i + 1) as u8;
+        let r = R::new(x0 + i as f32 * CAP_W, 0.0, CAP_W, CAP_H);
+        let pill = R::new(r.x + 5.0, r.y + 5.0, r.w - 10.0, r.h - 10.0);
+        let hov = hover == b;
+        let pressed = hov && down == b;
+        let fg = if b == 3 && hov {
+            p.fill(pill, R_CTRL, P().danger);
+            P().on_accent
+        } else if hov {
+            let bg = if pressed { P().off } else if P().dark { P().card_hover } else { P().nav_hover };
+            p.fill(pill, R_CTRL, bg);
+            P().text
+        } else if active {
+            P().muted
+        } else {
+            P().subtle
+        };
+        p.center(g, &p.f.caption, r, fg);
+    }
 }
 
 unsafe fn page_header(p: &Painter, r: R, title: &str, subtitle: &str) {
@@ -1194,8 +1551,9 @@ unsafe fn page_header(p: &Painter, r: R, title: &str, subtitle: &str) {
 }
 
 unsafe fn draw_sidebar(p: &mut Painter, page: Page, c: &config::Config) {
-    p.fill(R::new(0.0, 0.0, SIDE_W, WIN_H), 0.0, P().sidebar);
-    p.fill(R::new(SIDE_W - 1.0, 0.0, 1.0, WIN_H), 0.0, P().stroke);
+    // Le menu latéral monte jusqu'en haut de la fenêtre, sous la bande de la barre de titre.
+    p.fill(R::new(0.0, -TOP, SIDE_W, win_h() + TOP), 0.0, P().sidebar);
+    p.fill(R::new(SIDE_W - 1.0, -TOP, 1.0, win_h() + TOP), 0.0, P().stroke);
     p.logo(R::new(20.0, 24.0, 34.0, 34.0));
     p.left("ScreenApp", &p.f.brand, R::new(66.0, 22.0, 150.0, 22.0), P().text);
     p.left(concat!("v", env!("CARGO_PKG_VERSION")), &p.f.small_line, R::new(66.0, 42.0, 150.0, 18.0), P().subtle);
@@ -1229,7 +1587,7 @@ unsafe fn draw_sidebar(p: &mut Painter, page: Page, c: &config::Config) {
 
     // Mise à jour disponible : ligne cliquable au-dessus de l'état.
     if let crate::update::Status::Available { version, .. } = crate::update_status() {
-        let ur = R::new(10.0, WIN_H - 112.0, SIDE_W - 20.0, 44.0);
+        let ur = R::new(10.0, win_h() - 112.0, SIDE_W - 20.0, 44.0);
         let hov = p.hit(ur, Act::Nav(Page::About));
         p.fill(ur, R_CTRL, if hov { P().soft_hover } else { P().accent_soft });
         p.stroke(ur, R_CTRL, P().accent, 1.0);
@@ -1239,7 +1597,7 @@ unsafe fn draw_sidebar(p: &mut Painter, page: Page, c: &config::Config) {
     }
 
     // État en bas du menu.
-    let r = R::new(10.0, WIN_H - 58.0, SIDE_W - 20.0, 40.0);
+    let r = R::new(10.0, win_h() - 58.0, SIDE_W - 20.0, 40.0);
     p.separator(r.x, r.y - 8.0, r.w);
     if let Some(b) = p.brush(P().good) {
         let e = D2D1_ELLIPSE { point: D2D_POINT_2F { x: r.x + 14.0, y: r.y + 20.0 }, radiusX: 3.5, radiusY: 3.5 };
@@ -1284,10 +1642,10 @@ unsafe fn draw_tour(p: &mut Painter, step: usize) {
     let t = t.inset(-6.0, -6.0);
     let shade = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.62 };
     let around = [
-        R::new(0.0, 0.0, WIN_W, t.y.max(0.0)),
-        R::new(0.0, t.y + t.h, WIN_W, (WIN_H - t.y - t.h).max(0.0)),
+        R::new(0.0, -TOP, win_w(), (t.y + TOP).max(0.0)),
+        R::new(0.0, t.y + t.h, win_w(), (win_h() - t.y - t.h).max(0.0)),
         R::new(0.0, t.y, t.x.max(0.0), t.h),
-        R::new(t.x + t.w, t.y, (WIN_W - t.x - t.w).max(0.0), t.h),
+        R::new(t.x + t.w, t.y, (win_w() - t.x - t.w).max(0.0), t.h),
     ];
     for r in around {
         p.fill(r, 0.0, shade);
@@ -1297,13 +1655,13 @@ unsafe fn draw_tour(p: &mut Painter, step: usize) {
 
     // Bulle : sous la zone si possible, sinon au-dessus, sinon à droite, sinon dedans.
     let (bw, bh) = (372.0, 168.0);
-    let x = (t.x + t.w / 2.0 - bw / 2.0).clamp(12.0, WIN_W - bw - 12.0);
-    let (bx, by) = if t.y + t.h + 12.0 + bh <= WIN_H - 8.0 {
+    let x = (t.x + t.w / 2.0 - bw / 2.0).clamp(12.0, win_w() - bw - 12.0);
+    let (bx, by) = if t.y + t.h + 12.0 + bh <= win_h() - 8.0 {
         (x, t.y + t.h + 12.0)
     } else if t.y - 12.0 - bh >= 8.0 {
         (x, t.y - 12.0 - bh)
-    } else if t.x + t.w + 12.0 + bw <= WIN_W - 8.0 {
-        (t.x + t.w + 12.0, (t.y + 16.0).min(WIN_H - bh - 12.0))
+    } else if t.x + t.w + 12.0 + bw <= win_w() - 8.0 {
+        (t.x + t.w + 12.0, (t.y + 16.0).min(win_h() - bh - 12.0))
     } else {
         (t.x + t.w - bw - 16.0, t.y + t.h - bh - 16.0)
     };
@@ -1392,7 +1750,7 @@ unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
     }
     y += 60.0 + 16.0;
 
-    if y + 20.0 < WIN_H {
+    if y + 20.0 < win_h() {
         p.left("Pendant la capture : 1 à 6 pour dessiner, S pour sélectionner, O pour copier le texte, C pour copier une couleur.", &p.f.small, R::new(r.x, y, r.w, 36.0), P().subtle);
     }
 }
@@ -1632,7 +1990,7 @@ unsafe fn draw_upload(
                 x = r.x;
                 y += 40.0;
             }
-            if y + 34.0 > WIN_H - 8.0 {
+            if y + 34.0 > win_h() - 8.0 {
                 break;
             }
             let chip = R::new(x, y, wdt, 32.0);
@@ -1670,7 +2028,7 @@ unsafe fn draw_history(
     let rh = 64.0;
     let mut y = 104.0;
     for (i, e) in items.iter().enumerate() {
-        if y + rh > WIN_H - 12.0 {
+        if y + rh > win_h() - 12.0 {
             break;
         }
         let row = R::new(r.x, y, r.w, rh - 8.0);
@@ -1790,7 +2148,7 @@ unsafe fn sync_edit() {
     let s = dpi / 96.0;
     match rect {
         Some(r) => {
-            let (x, y, wdt, h) = ((r.x * s) as i32, (r.y * s) as i32, (r.w * s) as i32, (r.h * s) as i32);
+            let (x, y, wdt, h) = ((r.x * s) as i32, ((r.y + TOP) * s) as i32, (r.w * s) as i32, (r.h * s) as i32);
             if edit.is_null() {
                 let font = CreateFontW(
                     -((13.5 * s) as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr(),
@@ -1952,7 +2310,7 @@ unsafe fn act(a: Act) {
         Act::TourSkip => {
             config::update(|c| c.welcome_done = true);
         }
-        Act::TourBlock => {}
+        Act::TourBlock | Act::TrayPick(_) => {}
         Act::TourFinish => {
             // Configuration terminée : la fenêtre se ferme, ScreenApp reste dans la zone de notification.
             config::update(|c| c.welcome_done = true);
@@ -2140,7 +2498,7 @@ unsafe fn pick_dest(hwnd: HWND, i: u8) {
     items.push(("Importer un hébergeur (.sxcu)…".to_string(), false));
     let _ = hwnd;
     with(|u| {
-        let anchor = u.hits.iter().find(|(_, a)| *a == Act::PickDest(i)).map(|(r, _)| *r).unwrap_or(R::new(WIN_W - 300.0, 100.0, 186.0, 34.0));
+        let anchor = u.hits.iter().find(|(_, a)| *a == Act::PickDest(i)).map(|(r, _)| *r).unwrap_or(R::new(win_w() - 300.0, 100.0, 186.0, 34.0));
         u.menu = Some(Menu { kind: i, anchor, items });
     });
 }
@@ -2237,10 +2595,11 @@ unsafe fn on_key_recorded(vk: u32, mods: u32) {
 
 // ---------- Fenêtre ----------
 
+/// Position de la souris en coordonnées de page (DIP, sous la bande du haut).
 unsafe fn mouse_pos(lp: LPARAM, dpi: f32) -> (f32, f32) {
     let (x, y) = crate::util::point_from_lparam(lp);
     let s = dpi / 96.0;
-    (x as f32 / s, y as f32 / s)
+    (x as f32 / s, y as f32 / s - TOP)
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2261,9 +2620,77 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let h = ((lp >> 16) & 0xFFFF) as u32;
                     let _ = rt.Resize(&D2D_SIZE_U { width: wdt, height: h });
                 }
+                u.cap_hover = 0;
+                u.cap_down = 0;
             });
+            // La mise en page suit la taille : tout est redessiné.
+            redraw();
             0
         }
+        WM_NCCALCSIZE if wp != 0 => nc_calc_size(hwnd, wp, lp),
+        WM_NCHITTEST => {
+            let hit = DefWindowProcW(hwnd, msg, wp, lp);
+            if hit != HTCLIENT as LRESULT {
+                return hit; // bords gauche, droit et bas
+            }
+            let (x, y) = crate::util::point_from_lparam(lp);
+            let mut pt = POINT { x, y };
+            ScreenToClient(hwnd, &mut pt);
+            caption_hit(hwnd, pt) as LRESULT
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lp as *mut MINMAXINFO);
+            let (w, h) = min_window_size(GetDpiForWindow(hwnd).max(96));
+            mmi.ptMinTrackSize = POINT { x: w, y: h };
+            0
+        }
+        WM_ACTIVATE => {
+            redraw(); // boutons de la barre de titre plus discrets quand la fenêtre est en arrière-plan
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        // Boutons de la barre de titre : gérés ici, sinon Windows dessinerait ses anciens boutons.
+        WM_NCMOUSEMOVE => {
+            let b = cap_button(wp as u32);
+            if b != 0 {
+                let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: hwnd, dwHoverTime: 0 };
+                TrackMouseEvent(&mut tme);
+            }
+            if with(|u| std::mem::replace(&mut u.cap_hover, b) != b).unwrap_or(false) {
+                redraw();
+            }
+            if b != 0 { 0 } else { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        WM_NCMOUSELEAVE => {
+            if with(|u| std::mem::replace(&mut u.cap_hover, 0) != 0 || std::mem::replace(&mut u.cap_down, 0) != 0).unwrap_or(false) {
+                redraw();
+            }
+            0
+        }
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if cap_button(wp as u32) != 0 => {
+            let b = cap_button(wp as u32);
+            with(|u| {
+                u.cap_hover = b;
+                u.cap_down = b;
+            });
+            redraw();
+            0
+        }
+        WM_NCLBUTTONUP if cap_button(wp as u32) != 0 => {
+            let b = cap_button(wp as u32);
+            let down = with(|u| std::mem::replace(&mut u.cap_down, 0)).unwrap_or(0);
+            redraw();
+            if down == b {
+                let cmd = match b {
+                    1 => SC_MINIMIZE,
+                    2 if IsZoomed(hwnd) != 0 => SC_RESTORE,
+                    2 => SC_MAXIMIZE,
+                    _ => SC_CLOSE,
+                };
+                PostMessageW(hwnd, WM_SYSCOMMAND, cmd as WPARAM, 0);
+            }
+            0
+        }
+        WM_NCRBUTTONDOWN | WM_NCRBUTTONUP if cap_button(wp as u32) != 0 => 0,
         WM_DPICHANGED => {
             let dpi = (wp & 0xFFFF) as f32;
             with(|u| {
@@ -2288,7 +2715,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             ScreenToClient(hwnd, &mut pt);
             let done = with(|u| {
                 let s = u.dpi / 96.0;
-                let (mx, my) = (pt.x as f32 / s, pt.y as f32 / s);
+                let (mx, my) = (pt.x as f32 / s, pt.y as f32 / s - TOP);
                 if let Some((lines, scroll)) = &mut u.log {
                     let step = (delta / 120.0 * 3.0) as i64;
                     *scroll = (*scroll as i64 + step).clamp(0, lines.len().saturating_sub(1) as i64) as usize;
@@ -2373,7 +2800,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let grab = !hand
                     && with(|u| {
                         let s = u.dpi / 96.0;
-                        u.viewer.as_ref().is_some_and(|v| v.movable() && v.canvas.contains(pt.x as f32 / s, pt.y as f32 / s))
+                        u.viewer.as_ref().is_some_and(|v| v.movable() && v.canvas.contains(pt.x as f32 / s, pt.y as f32 / s - TOP))
                     })
                     .unwrap_or(false);
                 if grab {
@@ -2584,6 +3011,15 @@ pub fn shots(main: HWND, dir: &std::path::Path) {
                         c.welcome_done = true;
                         config::set_current(c);
                     }
+                }
+                // Menu de l'icône, ouvert comme depuis la zone de notification (en bas à droite).
+                let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+                if tray::test_open_at(main, sw - 60, sh - 10).is_some() {
+                    pump(400);
+                    if let Some(png) = tray::test_snap().and_then(|i| crate::output::encode_png(&i)) {
+                        let _ = std::fs::write(dir.join(format!("traymenu-{lang}-{theme}.png")), png);
+                    }
+                    close_tray_menu();
                 }
             }
         }

@@ -235,6 +235,79 @@ unsafe fn ocr_steps(r: &mut String) {
     let _ = writeln!(r);
 }
 
+/// Menu de l'icône : ouverture, photo, clavier, choix d'un élément, Échap, mémoire après fermeture.
+unsafe fn tray_steps(r: &mut String, hwnd: HWND, dir: &Path) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    // Comme depuis la zone de notification : en bas à droite, le menu s'ouvre au-dessus, à gauche.
+    let Some(rc) = crate::ui::test_tray_at(hwnd, sw - 60, sh - 10) else {
+        line(r, false, "Menu de l'icône", "non ouvert");
+        return;
+    };
+    pump(500);
+    let inside = rc.left >= 0 && rc.top >= 0 && rc.right <= sw && rc.bottom <= sh;
+    line(r, crate::ui::test_tray_open() && inside, "Menu de l'icône (DA de l'app)", &format!("{}x{} à ({}, {}), dans l'écran : {}", rc.right - rc.left, rc.bottom - rc.top, rc.left, rc.top, if inside { "oui" } else { "non" }));
+    if let Some(png) = crate::ui::test_tray_snap().and_then(|i| crate::output::encode_png(&i)) {
+        let _ = std::fs::write(dir.join("menu-icone.png"), png);
+    }
+    crate::ui::test_tray_key(VK_DOWN);
+    let first = crate::ui::test_tray_hover();
+    crate::ui::test_tray_key(VK_UP);
+    let last = crate::ui::test_tray_hover();
+    line(
+        r,
+        first.is_some_and(|f| f.1 == "Capturer une zone") && last.is_some_and(|l| l.1 == "Quitter ScreenApp"),
+        "Menu de l'icône au clavier (flèches)",
+        &format!("bas : {:?}, haut : {:?}", first.map(|f| f.1), last.map(|l| l.1)),
+    );
+    pump(300);
+    if let Some(png) = crate::ui::test_tray_snap().and_then(|i| crate::output::encode_png(&i)) {
+        let _ = std::fs::write(dir.join("menu-icone-quitter.png"), png);
+    }
+    crate::ui::test_tray_key(VK_UP);
+    crate::ui::test_tray_key(VK_UP);
+    let pick = crate::ui::test_tray_hover();
+    crate::ui::test_tray_key(VK_RETURN);
+    pump(1200);
+    let page = crate::ui::test_page();
+    line(
+        r,
+        !crate::ui::test_tray_open() && page == Some(crate::ui::Page::History),
+        "Menu de l'icône : Entrée sur « Historique »",
+        &format!("élément : {:?}, menu fermé : {}, page ouverte : {:?}", pick.map(|p| p.1), !crate::ui::test_tray_open(), page),
+    );
+    crate::ui::test_close();
+    pump(300);
+    crate::ui::test_tray_at(hwnd, sw / 2, sh / 2);
+    pump(300);
+    crate::ui::test_tray_key(VK_ESCAPE);
+    pump(200);
+    line(r, !crate::ui::test_tray_open(), "Menu de l'icône : Échap le ferme", if crate::ui::test_tray_open() { "toujours ouvert" } else { "fermé" });
+    // Ouvert puis fermé plusieurs fois : la mémoire ne doit pas grimper (rien ne reste après fermeture).
+    let mb = |b: usize| b as f32 / 1_048_576.0;
+    let mut commits = Vec::new();
+    for _ in 0..6 {
+        crate::ui::test_tray_at(hwnd, sw - 60, sh - 10);
+        pump(250);
+        crate::ui::close_tray_menu();
+        crate::trim_memory();
+        pump(150);
+        let (private, _, commit) = crate::mem_counters();
+        commits.push((mb(private), mb(commit)));
+    }
+    let grow = commits[5].1 - commits[1].1;
+    line(
+        r,
+        grow < 1.0,
+        "Menu de l'icône ouvert et fermé 6 fois",
+        &format!("mémoire réservée {}", commits.iter().map(|(p, c)| format!("{c:.1} Mo ({p:.1})")).collect::<Vec<_>>().join(" → ")),
+    );
+    idle(r, "au repos après le menu de l'icône");
+    let _ = writeln!(r, "MODULES après le menu de l'icône : {}", gpu_modules());
+    let _ = writeln!(r);
+}
+
 /// Mémoire étape par étape : repos, capture, fenêtre (rendu logiciel puis carte graphique), gros envoi.
 unsafe fn memory_steps(r: &mut String, hwnd: HWND, dir: &Path) {
     idle(r, "au repos, au démarrage");
@@ -384,6 +457,14 @@ pub fn run(hwnd: HWND, dir: &Path) {
 
     // Lecture du texte (OCR de Windows) sur une image d'exemple, et mémoire autour.
     unsafe { ocr_steps(&mut r) };
+
+    // Barre de titre intégrée, puis menu de l'icône dessiné par l'app.
+    unsafe { idle(&mut r, "au repos avant le test de la barre de titre") };
+    for (ok, what, detail) in crate::ui::test_titlebar(hwnd, dir) {
+        line(&mut r, ok, &what, &detail);
+    }
+    unsafe { idle(&mut r, "au repos après le test de la barre de titre") };
+    unsafe { tray_steps(&mut r, hwnd, dir) };
 
     // Notifications : aperçu (2 tailles), icône standard, avertissement. Photo de l'écran après chacune.
     unsafe {
