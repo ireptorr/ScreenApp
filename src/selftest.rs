@@ -70,7 +70,11 @@ unsafe extern "system" fn overlay_timer(_: HWND, _: u32, id: usize, _: u32) {
         1 => save_screen("overlay-toolbar.png"),
         2 => crate::overlay::test_open_palette(),
         3 => save_screen("overlay-palette.png"),
-        4 => crate::overlay::test_pick(PICK),
+        4 => crate::overlay::test_type_text((480, 420), "Bonjour ScreenApp 123"),
+        5 => save_screen("overlay-texte-saisie.png"),
+        6 => crate::overlay::test_commit_text(),
+        7 => save_screen("overlay-texte-valide.png"),
+        8 => crate::overlay::test_pick(PICK),
         _ => {
             windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(std::ptr::null_mut(), id);
             crate::overlay::cancel();
@@ -115,7 +119,7 @@ unsafe fn idle(report: &mut String, label: &str) {
 fn gpu_modules() -> String {
     use windows_sys::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleBaseNameW};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let keys = ["d3d11", "d3d12", "d3d10warp", "dxgi", "d2d1", "dwrite", "nvwgf", "nvd3d", "nvldumd", "igd", "igc", "amdxx", "atidxx", "aticfx", "wintypes"];
+    let keys = ["d3d11", "d3d12", "d3d10warp", "dxgi", "d2d1", "dwrite", "nvwgf", "nvd3d", "nvldumd", "igd", "igc", "amdxx", "atidxx", "aticfx", "wintypes", "windows.media.ocr", "windows.globalization", "mrmcorer", "windows.graphics"];
     let mut found = Vec::new();
     unsafe {
         let mut mods = vec![std::ptr::null_mut(); 512];
@@ -168,6 +172,63 @@ fn sink_server() -> Option<(u16, std::thread::JoinHandle<u64>)> {
         got
     });
     Some((port, h))
+}
+
+/// Image blanche avec deux lignes de texte noir (Segoe UI), comme une capture d'interface.
+unsafe fn text_sample() -> Image {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let (w, h) = (640, 170);
+    let dc = CreateCompatibleDC(std::ptr::null_mut());
+    let bi = crate::capture::bitmap_info(w, -h);
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+    let old = SelectObject(dc, bmp);
+    let white = CreateSolidBrush(0x00FFFFFF);
+    FillRect(dc, &windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h }, white);
+    DeleteObject(white);
+    let font = crate::annotate::make_font(44, FW_NORMAL as i32, "Segoe UI");
+    let of = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT as _);
+    SetTextColor(dc, 0);
+    for (y, t) in [(20, "ScreenApp lit ce texte"), (90, "Capture 2026 : OK")] {
+        let s: Vec<u16> = t.encode_utf16().collect();
+        TextOutW(dc, 24, y, s.as_ptr(), s.len() as i32);
+    }
+    GdiFlush();
+    let mut px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+    for p in px.chunks_exact_mut(4) {
+        p[3] = 255;
+    }
+    SelectObject(dc, of);
+    DeleteObject(font);
+    SelectObject(dc, old);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    Image { x: 0, y: 0, w, h, px }
+}
+
+unsafe fn ocr_steps(r: &mut String) {
+    let sample = text_sample();
+    if let Some(png) = crate::output::encode_png(&sample) {
+        OUT.with(|o| {
+            let _ = std::fs::write(o.borrow().join("ocr-exemple.png"), png);
+        });
+    }
+    idle(r, "avant la lecture du texte");
+    let t = std::time::Instant::now();
+    let res = std::thread::spawn(move || crate::ocr::run(sample)).join().unwrap_or_else(|_| Err("fil arrêté".into()));
+    let ms = t.elapsed().as_millis();
+    mem(r, "juste après la lecture du texte");
+    let _ = writeln!(r, "MODULES après la lecture du texte : {}", gpu_modules());
+    idle(r, "au repos après la lecture du texte");
+    match res {
+        Ok(text) => {
+            let ok = text.contains("ScreenApp") && text.contains("2026");
+            line(r, ok, "Lecture du texte (OCR de Windows)", &format!("« {} » en {ms} ms", text.replace("\r\n", " / ")));
+        }
+        Err(e) => line(r, false, "Lecture du texte (OCR de Windows)", &e),
+    }
+    let _ = writeln!(r);
 }
 
 /// Mémoire étape par étape : repos, capture, fenêtre (rendu logiciel puis carte graphique), gros envoi.
@@ -297,8 +358,8 @@ pub fn run(hwnd: HWND, dir: &Path) {
         let t = std::time::Instant::now();
         let res = crate::overlay::select_region(img.clone(), false);
         let detail = same_as_source(&res, img);
-        let ok = detail.ends_with("identiques à l'écran") && STEP.with(|s| s.get()) >= 4;
-        line(&mut r, ok, "Sélection avec la barre (barre, palette, zone tracée)", &format!("{detail} ; fermée en {} ms", t.elapsed().as_millis()));
+        let ok = detail.ends_with("identiques à l'écran") && STEP.with(|s| s.get()) >= 8;
+        line(&mut r, ok, "Sélection avec la barre (barre, palette, texte saisi, zone tracée)", &format!("{detail} ; fermée en {} ms", t.elapsed().as_millis()));
         // Sélection classique : capture directe de la zone, sans la barre.
         let mut c = crate::config::get();
         c.capture_toolbar = false;
@@ -309,7 +370,16 @@ pub fn run(hwnd: HWND, dir: &Path) {
         line(&mut r, detail.ends_with("identiques à l'écran"), "Sélection classique (zone tracée)", &detail);
         c.capture_toolbar = true;
         crate::config::set_current(c);
+        // Texte d'une zone : la zone tracée est rendue pour être lue, pas enregistrée.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(std::ptr::null_mut(), 0, 800, Some(pick_timer)) };
+        let res = crate::overlay::select_text(img.clone());
+        let asked = crate::overlay::take_text_request();
+        let detail = same_as_source(&res, img);
+        line(&mut r, asked && detail.ends_with("identiques à l'écran"), "Sélection en mode texte", &format!("{detail} ; lecture demandée : {}", if asked { "oui" } else { "non" }));
     }
+
+    // Lecture du texte (OCR de Windows) sur une image d'exemple, et mémoire autour.
+    unsafe { ocr_steps(&mut r) };
 
     // Notifications : aperçu (2 tailles), icône standard, avertissement. Photo de l'écran après chacune.
     unsafe {

@@ -96,6 +96,7 @@ ScreenApp is a screenshot tool for Windows that stays out of your way. Press a k
 - Animated GIF recording of any area.
 - Works over games: frames are read straight from the GPU (DXGI), so fullscreen DirectX, Vulkan and OpenGL games don't come out black.
 - Magnifier with the pixel color under the cursor, and `C` copies it.
+- Copy the text of any area instead of the image (`O`, or *Copy text from an area* in the tray menu), read by the OCR built into Windows.
 
 **Annotate**
 - Rectangle, arrow, pen, text, highlighter and blur.

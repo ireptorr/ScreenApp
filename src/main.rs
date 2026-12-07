@@ -15,6 +15,7 @@ mod history;
 mod hotkeys;
 mod json;
 mod log;
+mod ocr;
 mod output;
 mod overlay;
 mod recorder;
@@ -60,6 +61,7 @@ const ID_SEND_LAST: usize = 20;
 pub const CMD_SEND_FILE: usize = 23;
 pub const CMD_UPLOAD_PAGE: usize = 24;
 pub const CMD_SEND_TEXT: usize = 25;
+pub const CMD_TEXT: usize = 26;
 
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 
@@ -357,6 +359,45 @@ unsafe fn refresh_tip(hwnd: HWND) {
 }
 
 const WM_UPLOAD_PROGRESS: u32 = WM_APP + 8;
+const WM_OCR_DONE: u32 = WM_APP + 9; // lParam = Box<Result<String, String>>
+
+/// Lit le texte de la zone sur un fil à part (le moteur de Windows y est chargé puis libéré).
+fn start_ocr(hwnd: HWND, img: capture::Image) {
+    log::line(&format!("Lecture du texte d'une zone {}x{}", img.w, img.h));
+    let h = hwnd as isize;
+    std::thread::spawn(move || {
+        let r = ocr::run(img);
+        let boxed = Box::into_raw(Box::new(r));
+        unsafe {
+            if PostMessageW(h as HWND, WM_OCR_DONE, 0, boxed as LPARAM) == 0 {
+                drop(Box::from_raw(boxed));
+            }
+        }
+    });
+}
+
+/// Fin de lecture : le texte part dans le presse-papiers.
+unsafe fn ocr_done(hwnd: HWND, r: Result<String, String>) {
+    match r {
+        Ok(text) if !text.trim().is_empty() => {
+            output::copy_text(hwnd, &text);
+            let lines = text.lines().count();
+            log::line(&format!("Texte copié : {} caractères, {lines} ligne(s)", text.chars().count()));
+            // Début du texte dans la notification (Windows coupe au-delà d'environ 200 caractères).
+            let mut preview: String = text.chars().take(180).collect();
+            if preview.len() < text.len() {
+                preview.push('…');
+            }
+            notify(hwnd, "Texte copié", &preview, None);
+        }
+        Ok(_) => notify_always(hwnd, "Aucun texte trouvé", "Essaie une zone plus grande ou un texte plus net."),
+        Err(e) => {
+            log::line(&format!("Lecture du texte : {e}"));
+            notify_always(hwnd, "Texte non lu", &e);
+        }
+    }
+    trim_memory();
+}
 
 thread_local! {
     static UPLOAD_NAME: RefCell<String> = const { RefCell::new(String::new()) };
@@ -544,6 +585,7 @@ pub enum Mode {
     Region,
     Full,
     Window,
+    Text, // zone dont on copie le texte (OCR)
 }
 
 /// Vrai si ce fil est dans la boucle d'un menu (ou d'un déplacement de fenêtre), qui garde la souris.
@@ -571,11 +613,13 @@ unsafe fn do_capture(hwnd: HWND, mode: Mode) {
         Mode::Region => "Capture zone demandée",
         Mode::Full => "Capture écran entier demandée",
         Mode::Window => "Capture fenêtre active demandée",
+        Mode::Text => "Texte d'une zone demandé",
     });
     let t0 = std::time::Instant::now();
     let grabbed = match pre {
         Some((img, _)) => Some(img),
-        None => capture::grab_virtual_screen(c.cursor, c.hide_icons),
+        // Lecture du texte : jamais de curseur par-dessus les lettres.
+        None => capture::grab_virtual_screen(c.cursor && mode != Mode::Text, c.hide_icons),
     };
     log::line(&format!(
         "Écran lu en {} ms : {}",
@@ -585,6 +629,7 @@ unsafe fn do_capture(hwnd: HWND, mode: Mode) {
     if let Some(full) = grabbed {
         let img = match mode {
             Mode::Region => overlay::select_region(full, c.annotate), // l'écran passe à la sélection, sans copie
+            Mode::Text => overlay::select_text(full),
             Mode::Full => Some(full),
             Mode::Window => match window_rect {
                 Some(r) => {
@@ -595,6 +640,17 @@ unsafe fn do_capture(hwnd: HWND, mode: Mode) {
                 None => Some(full),
             },
         };
+        let wants_text = overlay::take_text_request();
+        if wants_text {
+            if let Some(img) = img.filter(|i| i.w > 0 && i.h > 0) {
+                start_ocr(hwnd, img);
+            } else {
+                log::line("Sélection annulée");
+            }
+            BUSY.with(|b| b.set(false));
+            trim_memory();
+            return;
+        }
         if let Some(col) = overlay::take_picked_color() {
             let hex = format!("#{col:06X}");
             output::copy_text(hwnd, &hex);
@@ -632,6 +688,7 @@ unsafe fn do_capture(hwnd: HWND, mode: Mode) {
                 Mode::Region => "Zone",
                 Mode::Full => "Écran",
                 Mode::Window => "Fenêtre",
+                Mode::Text => "Zone",
             };
             history::add(kind, &d.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), "", Some(&img));
             if let Some(png) = d.data {
@@ -983,6 +1040,7 @@ unsafe fn show_menu(hwnd: HWND) {
     let menu = CreatePopupMenu();
     add(menu, CMD_REGION, &format!("Capturer une zone\t{}", config::hotkey_text(c.hk_region)), 0);
     add(menu, CMD_FULL, &format!("Capturer l'écran entier\t{}", config::hotkey_text(c.hk_full)), 0);
+    add(menu, CMD_TEXT, "Copier le texte d'une zone", 0);
     let gif_label = if recorder::is_running() { "Arrêter le GIF".to_string() } else { format!("Enregistrer un GIF\t{}", config::hotkey_text(c.hk_gif)) };
     add(menu, CMD_GIF, &gif_label, 0);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -1010,6 +1068,7 @@ unsafe fn on_command(hwnd: HWND, id: usize) {
     match id {
         CMD_REGION => do_capture(hwnd, Mode::Region),
         CMD_FULL => do_capture(hwnd, Mode::Full),
+        CMD_TEXT => do_capture(hwnd, Mode::Text),
         CMD_GIF => toggle_gif(hwnd),
         CMD_HISTORY => ui::open(hwnd, Some(ui::Page::History)),
         CMD_FOLDER => {
@@ -1112,6 +1171,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             0
         }
+        WM_OCR_DONE => {
+            let r = *Box::from_raw(lp as *mut Result<String, String>);
+            ocr_done(hwnd, r);
+            0
+        }
         WM_UPLOAD_PROGRESS => {
             let name = UPLOAD_NAME.with(|n| n.borrow().clone());
             tray_progress(hwnd, Some(wp as u32), &name);
@@ -1162,7 +1226,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_COMMAND => {
             let id = wp & 0xFFFF;
-            if lp == 1 && (id == CMD_REGION || id == CMD_FULL || id == CMD_GIF) {
+            if lp == 1 && (id == CMD_REGION || id == CMD_FULL || id == CMD_GIF || id == CMD_TEXT) {
                 // Lancée depuis la fenêtre : on attend qu'elle ait disparu de l'écran.
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 on_command(hwnd, id);

@@ -9,6 +9,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Btn {
     Select,
+    Text,
     Tool(Tool),
     Color,
     Undo,
@@ -20,6 +21,7 @@ impl Btn {
     pub fn label(self) -> &'static str {
         match self {
             Btn::Select => "Sélectionner la zone à capturer (S)",
+            Btn::Text => "Copier le texte de la zone (O)",
             Btn::Tool(t) => t.label(),
             Btn::Color => "Couleur : ouvrir la palette (C : suivante, molette : épaisseur)",
             Btn::Undo => "Annuler le dernier trait (Ctrl+Z)",
@@ -85,10 +87,15 @@ fn layout_inner(with_select: bool, scale: f32) -> Layout {
     let gap = s(10.0);
     let mut order: Vec<Option<Btn>> = Vec::new();
     if with_select {
-        order.extend([Some(Btn::Select), None]);
+        // Barre dès l'appui : deux façons de tracer la zone, en image ou en texte.
+        order.extend([Some(Btn::Select), Some(Btn::Text), None]);
     }
     order.extend(Tool::ALL.iter().map(|t| Some(Btn::Tool(*t))));
-    order.extend([None, Some(Btn::Color), Some(Btn::Undo), None, Some(Btn::Cancel), Some(Btn::Ok)]);
+    order.extend([None, Some(Btn::Color), Some(Btn::Undo), None]);
+    if !with_select {
+        order.push(Some(Btn::Text)); // zone déjà tracée : copier son texte
+    }
+    order.extend([Some(Btn::Cancel), Some(Btn::Ok)]);
     let width = pad * 2
         + order.iter().map(|b| if b.is_some() { btn } else { gap }).sum::<i32>();
     let height = btn + pad * 2;
@@ -155,6 +162,7 @@ pub struct Look {
     pub hover: Option<Btn>,
     pub can_undo: bool,
     pub picking: bool,
+    pub text: bool, // tracé en mode texte (copie du texte de la zone)
 }
 
 pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
@@ -177,7 +185,7 @@ pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
     let lw = s(2.0);
     for (b, r) in &l.buttons {
         let inner = RECT { left: r.left + s(2.0), top: r.top + s(2.0), right: r.right - s(2.0), bottom: r.bottom - s(2.0) };
-        let active = if look.picking { *b == Btn::Select } else { *b == Btn::Tool(look.tool) };
+        let active = if look.picking { *b == if look.text { Btn::Text } else { Btn::Select } } else { *b == Btn::Tool(look.tool) };
         if active {
             fill(dc, &inner, ACCENT);
         } else if look.hover == Some(*b) {
@@ -197,6 +205,23 @@ pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
                         LineTo(dc, x, y + dy * l);
                     }
                 });
+            }
+            Btn::Text => {
+                // Coins de viseur autour de lignes de texte.
+                let l = s(4.0);
+                with_pen(dc, fg, lw, || {
+                    for (x, y, dx, dy) in [(x0, y0, 1, 1), (x1, y0, -1, 1), (x0, y1, 1, -1), (x1, y1, -1, -1)] {
+                        MoveToEx(dc, x + dx * l, y, null_mut());
+                        LineTo(dc, x, y);
+                        LineTo(dc, x, y + dy * l);
+                    }
+                });
+                let lt = s(2.0).max(1);
+                let (ix, iw) = (x0 + s(4.0), x1 - x0 - s(8.0));
+                for (i, frac) in [1.0f32, 0.7, 0.85].iter().enumerate() {
+                    let y = y0 + s(5.0) + i as i32 * s(4.0);
+                    fill(dc, &RECT { left: ix, top: y, right: ix + (iw as f32 * frac) as i32, bottom: y + lt }, fg);
+                }
             }
             Btn::Tool(Tool::Rect) => with_pen(dc, fg, lw, || {
                 Rectangle(dc, x0, y0 + s(2.0), x1, y1 - s(2.0));

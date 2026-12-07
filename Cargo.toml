@@ -31,6 +31,11 @@ features = [
   "Win32_System_Com",
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",
+  "Foundation_Collections",
+  "Globalization",
+  "Graphics_Imaging",
+  "Media_Ocr",
+  "Storage_Streams",
 ]
 
 [dependencies.windows-sys]

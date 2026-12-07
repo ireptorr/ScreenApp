@@ -96,6 +96,7 @@ ScreenApp est un outil de capture d'écran pour Windows qui ne se fait pas remar
 - Enregistrement d'un GIF animé sur n'importe quelle zone.
 - Marche par-dessus les jeux : l'image est lue directement sur la carte graphique (DXGI), donc les jeux DirectX, Vulkan et OpenGL en plein écran ne sortent pas en noir.
 - Loupe avec la couleur du pixel sous le curseur, que `C` copie.
+- Copie le texte d'une zone au lieu de l'image (`O`, ou *Copier le texte d'une zone* dans le menu de l'icône), lu par la reconnaissance de texte intégrée à Windows.
 
 **Annoter**
 - Rectangle, flèche, crayon, texte, surligneur et flou.

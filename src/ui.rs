@@ -1393,7 +1393,7 @@ unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
     y += 60.0 + 16.0;
 
     if y + 20.0 < WIN_H {
-        p.left("Pendant la capture : 1 à 6 pour dessiner, S pour sélectionner, C pour copier une couleur.", &p.f.small, R::new(r.x, y, r.w, 36.0), P().subtle);
+        p.left("Pendant la capture : 1 à 6 pour dessiner, S pour sélectionner, O pour copier le texte, C pour copier une couleur.", &p.f.small, R::new(r.x, y, r.w, 36.0), P().subtle);
     }
 }
 

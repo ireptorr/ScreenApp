@@ -534,13 +534,11 @@ impl Drop for Surface {
     }
 }
 
+/// Texte en cours de saisie, dessiné directement sur la capture (pas de champ Windows).
 struct TextEdit {
-    hwnd: HWND,
-    font: HFONT,
-    brush: HBRUSH,
     at: (i32, i32),
     height: i32,
-    color: u32,
+    buf: Vec<u16>,
 }
 
 struct Edit {
@@ -586,6 +584,8 @@ struct State {
     picked: Option<u32>,
     studio: bool,               // barre d'outils dès l'appui, dessin sur tout l'écran
     picking: bool,              // outil « Sélection » actif
+    text_mode: bool,            // la zone tracée sert à copier son texte (OCR)
+    text_out: bool,             // le résultat est à lire en texte
     anchor: Option<(i32, i32)>, // début de la zone en mode studio
     bar_at: (i32, i32, i32),    // origine x, y et largeur du moniteur de la barre
     dirty: RECT,                // zone touchée par le dernier dessin des éléments mobiles
@@ -617,7 +617,17 @@ fn inside(r: &RECT, p: (i32, i32)) -> bool {
 
 /// Affiche le sélecteur ; renvoie la zone choisie, annotations comprises.
 pub fn select_region(img: Image, annotate: bool) -> Option<Image> {
-    select(img, annotate, false, None).0
+    select(img, annotate, false, None, false).0
+}
+
+/// Sélection d'une zone dont on veut le texte : l'image renvoyée est à lire, pas à enregistrer.
+pub fn select_text(img: Image) -> Option<Image> {
+    select(img, false, false, None, true).0
+}
+
+/// La dernière sélection demandait-elle le texte de la zone (bouton Texte, touche O) ?
+pub fn take_text_request() -> bool {
+    TEXT_WANTED.with(|t| t.replace(false))
 }
 
 /// Visionneuse et retouche : affiche `orig` sur le moniteur `mon` (coordonnées écran)
@@ -646,13 +656,13 @@ pub fn view_and_edit(orig: Image, mon: RECT, bg: [u8; 3], scale: f32) -> Option<
         px.copy_from_slice(std::slice::from_raw_parts(canvas.bits, n));
     }
     let img = Image { x: mon.left, y: mon.top, w: mw, h: mh, px };
-    select(img, true, false, Some(View { orig, at, k })).0
+    select(img, true, false, Some(View { orig, at, k }), false).0
 }
 
 /// Sélection seule (pour le GIF) : renvoie le rectangle en coordonnées écran.
 pub fn select_rect(img: Image) -> Option<RECT> {
     let (ox, oy) = (img.x, img.y);
-    select(img, false, true, None).1.map(|r| RECT { left: r.left + ox, top: r.top + oy, right: r.right + ox, bottom: r.bottom + oy })
+    select(img, false, true, None, false).1.map(|r| RECT { left: r.left + ox, top: r.top + oy, right: r.right + ox, bottom: r.bottom + oy })
 }
 
 /// Couleur copiée avec la touche C pendant la sélection (0x00RRGGBB), le cas échéant.
@@ -662,9 +672,10 @@ pub fn take_picked_color() -> Option<u32> {
 
 thread_local! {
     static PICKED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static TEXT_WANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn select(img: Image, annotate: bool, rect_only: bool, view: Option<View>) -> (Option<Image>, Option<RECT>) {
+fn select(img: Image, annotate: bool, rect_only: bool, view: Option<View>, text_mode: bool) -> (Option<Image>, Option<RECT>) {
     unsafe {
         let hinst = GetModuleHandleW(null());
         let class = wide("ScreenAppOverlay");
@@ -727,6 +738,8 @@ fn select(img: Image, annotate: bool, rect_only: bool, view: Option<View>) -> (O
             picked: None,
             studio: !rect_only && view.is_none() && crate::config::get().capture_toolbar,
             picking: true,
+            text_mode,
+            text_out: false,
             anchor: None,
             bar_at: monitor_at(pt, (ix, iy, iw)),
             dirty: RECT { left: 0, top: 0, right: 0, bottom: 0 },
@@ -784,19 +797,6 @@ fn select(img: Image, annotate: bool, rect_only: bool, view: Option<View>) -> (O
                     }
                     continue;
                 }
-                // Entrée / Échap dans la zone de texte : valider / annuler le texte.
-                if msg.message == WM_KEYDOWN {
-                    let key = msg.wParam as u16;
-                    let in_text = with(|st| match &st.mode {
-                        Mode::Edit(e) => e.text.as_ref().is_some_and(|t| t.hwnd == msg.hwnd),
-                        _ => false,
-                    })
-                    .unwrap_or(false);
-                    if in_text && (key == VK_RETURN || key == VK_ESCAPE) {
-                        end_text(hwnd, key == VK_RETURN);
-                        continue;
-                    }
-                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -808,6 +808,7 @@ fn select(img: Image, annotate: bool, rect_only: bool, view: Option<View>) -> (O
         match st {
             Some(st) => {
                 PICKED.with(|p| p.set(st.picked));
+                TEXT_WANTED.with(|t| t.set(st.text_out && st.result.is_some()));
                 (st.result, st.out_rect)
             }
             None => (None, None),
@@ -876,7 +877,7 @@ fn moving_bounds(st: &State) -> RECT {
     let s = st.scale;
     let (x, y) = st.cur;
     let full = RECT { left: 0, top: 0, right: st.w, bottom: st.h };
-    if matches!(&st.mode, Mode::Edit(e) if e.drawing.is_some() || e.text.is_some()) {
+    if matches!(&st.mode, Mode::Edit(e) if e.drawing.is_some()) {
         return full;
     }
     // Loupe (dans n'importe quel coin autour du curseur) + rappel des touches.
@@ -946,6 +947,20 @@ unsafe fn rerender(e: &mut Edit, full: &Src) {
 
 unsafe fn validate(hwnd: HWND) {
     end_text(hwnd, true);
+    // Mode texte (Entrée) : texte de tout l'écran.
+    let whole_text = with(|st| {
+        if !(st.text_mode && (st.picking || matches!(st.mode, Mode::Select { .. }))) {
+            return false;
+        }
+        st.result = Some(st.full.crop(0, 0, st.w, st.h));
+        st.text_out = true;
+        st.done = true;
+        true
+    })
+    .unwrap_or(false);
+    if whole_text {
+        return;
+    }
     // Visionneuse : on redessine les annotations sur l'image d'origine, en pleine résolution.
     let viewed = with(|st| {
         let v = st.view.as_ref()?;
@@ -995,47 +1010,130 @@ fn current_color(st: &State) -> u32 {
     st.color
 }
 
-/// Ouvre une petite zone de saisie à l'endroit cliqué (outil Texte).
+/// Commence un texte à l'endroit cliqué (outil Texte) : la saisie s'affiche directement sur
+/// la capture, telle qu'elle sera enregistrée, avec un curseur et un cadre ambre.
 unsafe fn start_text(hwnd: HWND, p: (i32, i32)) {
-    let info = with(|st| {
-        let color = current_color(st);
+    let started = with(|st| {
         let height = annotate::text_height(st.size);
-        match &st.mode {
-            Mode::Edit(e) => Some((color, height, e.sel)),
+        match &mut st.mode {
+            Mode::Edit(e) => {
+                e.text = Some(TextEdit { at: (p.0, p.1 - height / 2), height, buf: Vec::new() });
+                true
+            }
+            _ => false,
+        }
+    })
+    .unwrap_or(false);
+    if started {
+        SetFocus(hwnd);
+        text_changed(hwnd, None);
+    }
+}
+
+/// Largeur du texte saisi et hauteur d'une ligne, avec la police de l'annotation.
+unsafe fn text_extent(t: &TextEdit) -> (i32, i32) {
+    let dc = CreateCompatibleDC(null_mut());
+    let font = make_font(t.height, FW_SEMIBOLD as i32, "Segoe UI");
+    let of = SelectObject(dc, font);
+    let mut sz = SIZE { cx: 0, cy: 0 };
+    if !t.buf.is_empty() {
+        GetTextExtentPoint32W(dc, t.buf.as_ptr(), t.buf.len() as i32, &mut sz);
+    }
+    let mut tm: TEXTMETRICW = std::mem::zeroed();
+    GetTextMetricsW(dc, &mut tm);
+    SelectObject(dc, of);
+    DeleteObject(font);
+    DeleteDC(dc);
+    (sz.cx, tm.tmHeight.max(t.height))
+}
+
+/// Cadre autour du texte en cours de saisie.
+unsafe fn text_box(t: &TextEdit, scale: f32) -> RECT {
+    let (w, h) = text_extent(t);
+    let pad = (6.0 * scale) as i32;
+    RECT { left: t.at.0 - pad, top: t.at.1 - pad, right: t.at.0 + w.max(t.height / 2) + pad + 3, bottom: t.at.1 + h + pad }
+}
+
+/// Repeint seulement le cadre du texte (avant et après la modification).
+unsafe fn text_changed(hwnd: HWND, before: Option<RECT>) {
+    let now = with(|st| match &st.mode {
+        Mode::Edit(e) => e.text.as_ref().map(|t| text_box(t, st.scale)),
+        _ => None,
+    })
+    .flatten();
+    let r = match (before, now) {
+        (Some(a), Some(b)) => union(a, b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return,
+    };
+    InvalidateRect(hwnd, &grow(&r, 4), 0);
+}
+
+/// Texte en cours : aperçu exact de l'annotation, curseur et cadre ambre (aucune fenêtre Windows).
+unsafe fn draw_text_input(b: HDC, t: &TextEdit, color: u32, scale: f32, clip: Option<RECT>) {
+    let accent = CreateSolidBrush(ACCENT);
+    FrameRect(b, &text_box(t, scale), accent);
+    let saved = SaveDC(b);
+    if let Some(c) = clip {
+        IntersectClipRect(b, c.left, c.top, c.right, c.bottom);
+    }
+    if !t.buf.is_empty() {
+        annotate::draw_gdi(b, &Shape::Text { at: t.at, text: t.buf.clone(), color, height: t.height });
+    }
+    RestoreDC(b, saved);
+    let (w, h) = text_extent(t);
+    let cx = t.at.0 + w + 1;
+    let cw = ((2.0 * scale) as i32).max(2);
+    FillRect(b, &RECT { left: cx, top: t.at.1 + h / 10, right: cx + cw, bottom: t.at.1 + h - h / 10 }, accent);
+    DeleteObject(accent);
+}
+
+/// Touche pendant la saisie d'un texte. Renvoie vrai si elle a été prise.
+unsafe fn text_key(hwnd: HWND, key: u16) -> bool {
+    let typing = with(|st| matches!(&st.mode, Mode::Edit(e) if e.text.is_some())).unwrap_or(false);
+    if !typing {
+        return false;
+    }
+    let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+    match key {
+        VK_RETURN => end_text(hwnd, true),
+        VK_ESCAPE => end_text(hwnd, false),
+        VK_BACK => edit_text(hwnd, |buf| {
+            // Un caractère, ou une paire de substitution entière (émoji).
+            let n = if buf.len() >= 2 && (0xDC00..0xE000).contains(&buf[buf.len() - 1]) { 2 } else { 1 };
+            buf.truncate(buf.len().saturating_sub(n));
+        }),
+        _ if ctrl && key == b'V' as u16 => {
+            if let Some(t) = crate::output::clipboard_text(hwnd) {
+                let line: String = t.split(['\r', '\n']).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+                edit_text(hwnd, |buf| buf.extend(line.encode_utf16()));
+            }
+        }
+        _ => {} // les caractères arrivent par WM_CHAR ; les raccourcis des outils sont ignorés
+    }
+    true
+}
+
+/// Modifie le texte en cours et repeint son cadre.
+unsafe fn edit_text(hwnd: HWND, f: impl FnOnce(&mut Vec<u16>)) {
+    let before = with(|st| {
+        let scale = st.scale;
+        match &mut st.mode {
+            Mode::Edit(e) => e.text.as_mut().map(|t| {
+                let r = text_box(t, scale);
+                f(&mut t.buf);
+                r
+            }),
             _ => None,
         }
     })
     .flatten();
-    let Some((color, height, sel)) = info else { return };
-    let font = make_font(height, FW_SEMIBOLD as i32, "Segoe UI");
-    let width = (sel.right - p.0).max(height * 6);
-    let edit = CreateWindowExW(
-        0,
-        wide("EDIT").as_ptr(),
-        null(),
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
-        p.0, p.1, width, height + height / 3,
-        hwnd, null_mut(), GetModuleHandleW(null()), null(),
-    );
-    if edit.is_null() {
-        DeleteObject(font);
-        return;
+    if before.is_some() {
+        text_changed(hwnd, before);
     }
-    SendMessageW(edit, WM_SETFONT, font as usize, 1);
-    SendMessageW(edit, 0x00D3 /* EM_SETMARGINS */, (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize, 0);
-    // Fond contrasté pour que le texte reste lisible pendant la saisie.
-    let lum = (color & 0xFF) * 3 + ((color >> 8) & 0xFF) * 6 + ((color >> 16) & 0xFF);
-    let bg = if lum > 1200 { 0x00202020 } else { 0x00F5F5F5 };
-    let brush = CreateSolidBrush(bg);
-    with(|st| {
-        if let Mode::Edit(e) = &mut st.mode {
-            e.text = Some(TextEdit { hwnd: edit, font, brush, at: p, height, color });
-        }
-    });
-    SetFocus(edit);
 }
 
-/// Ferme la zone de saisie ; si `keep`, le texte devient une annotation.
+/// Termine le texte ; si `keep`, il devient une annotation.
 unsafe fn end_text(hwnd: HWND, keep: bool) {
     let t = with(|st| match &mut st.mode {
         Mode::Edit(e) => e.text.take(),
@@ -1043,36 +1141,64 @@ unsafe fn end_text(hwnd: HWND, keep: bool) {
     })
     .flatten();
     let Some(t) = t else { return };
-    let len = GetWindowTextLengthW(t.hwnd);
-    let mut buf = vec![0u16; len as usize + 1];
-    GetWindowTextW(t.hwnd, buf.as_mut_ptr(), buf.len() as i32);
-    buf.truncate(len as usize);
-    DestroyWindow(t.hwnd);
-    DeleteObject(t.font);
-    DeleteObject(t.brush);
-    if keep && !buf.is_empty() {
+    let r = with(|st| text_box(&t, st.scale));
+    if keep && !t.buf.is_empty() {
         with(|st| {
+            let color = current_color(st);
             if let Mode::Edit(e) = &mut st.mode {
-                // Petit décalage pour coller à la position du texte dans la zone de saisie.
-                let shape = Shape::Text { at: (t.at.0, t.at.1 + t.height / 8), text: buf, color: t.color, height: t.height };
-                e.shapes.push(shape);
+                e.shapes.push(Shape::Text { at: t.at, text: t.buf, color, height: t.height });
                 rerender(e, &st.full);
             }
         });
     }
-    SetFocus(hwnd);
-    redraw(hwnd);
+    match r {
+        Some(r) if !keep => {
+            InvalidateRect(hwnd, &grow(&r, 4), 0);
+        }
+        _ => redraw(hwnd),
+    }
 }
 
 unsafe fn press(hwnd: HWND, b: Btn) {
+    if b != Btn::Color {
+        end_text(hwnd, true); // le texte en cours devient une annotation avant de changer d'outil
+    }
     match b {
         Btn::Select => {
-            with(|st| st.picking = true);
+            with(|st| {
+                st.picking = true;
+                st.text_mode = false;
+            });
+        }
+        Btn::Text => {
+            let done = with(|st| {
+                if st.studio {
+                    // Barre dès l'appui : la prochaine zone tracée donne son texte.
+                    st.picking = true;
+                    st.text_mode = true;
+                    st.anchor = None;
+                    return false;
+                }
+                // Zone déjà tracée : on lit son texte (pixels d'origine, sans les dessins).
+                let r = match &st.mode {
+                    Mode::Edit(e) => e.sel,
+                    _ => return false,
+                };
+                st.result = Some(st.full.crop(r.left, r.top, r.right - r.left, r.bottom - r.top));
+                st.text_out = true;
+                st.done = true;
+                true
+            })
+            .unwrap_or(false);
+            if done {
+                return;
+            }
         }
         Btn::Tool(t) => {
             with(|st| {
                 st.tool = t;
                 st.picking = false;
+                st.text_mode = false;
                 st.anchor = None;
             });
         }
@@ -1119,7 +1245,9 @@ unsafe fn paint(hwnd: HWND) {
             }
             Mode::Select { anchor: None } => {
                 // Avant le clic : rappel des touches près du curseur (la loupe montre la position).
-                let hint = if st.annotate {
+                let hint = if st.text_mode {
+                    "Glisse sur le texte à copier · Échap : annuler"
+                } else if st.annotate {
                     "Glisse pour capturer · Échap : annuler"
                 } else {
                     "Glisse pour capturer · Maj en relâchant : dessiner · Échap : annuler"
@@ -1138,7 +1266,12 @@ unsafe fn paint(hwnd: HWND) {
                         Some(r)
                     }
                     None => {
-                        draw_hint(st, b, "Glisse pour capturer · 1 à 6 : dessiner · Entrée : tout l'écran · Échap : annuler");
+                        let hint = if st.text_mode {
+                            "Glisse sur le texte à copier · Entrée : tout l'écran · Échap : annuler"
+                        } else {
+                            "Glisse pour capturer · 1 à 6 : dessiner · Entrée : tout l'écran · Échap : annuler"
+                        };
+                        draw_hint(st, b, hint);
                         None
                     }
                 }
@@ -1148,6 +1281,9 @@ unsafe fn paint(hwnd: HWND) {
                 BitBlt(b, p.left, p.top, p.right - p.left, p.bottom - p.top, e.comp.dc, p.left, p.top, SRCCOPY);
                 if let Some(s) = &e.drawing {
                     annotate::draw_gdi(b, s);
+                }
+                if let Some(t) = &e.text {
+                    draw_text_input(b, t, current_color(st), st.scale, None);
                 }
                 None
             }
@@ -1160,13 +1296,16 @@ unsafe fn paint(hwnd: HWND) {
                     annotate::draw_gdi(b, s);
                     RestoreDC(b, saved);
                 }
+                if let Some(t) = &e.text {
+                    draw_text_input(b, t, current_color(st), st.scale, Some(r));
+                }
                 Some(r)
             }
         };
 
         // Loupe (pendant la sélection) : zoom ×8 autour du curseur + couleur du pixel.
         let loupe = matches!(st.mode, Mode::Select { .. }) || (st.studio && st.picking) || st.eyedrop;
-        if loupe && !toolbar_layout(st).is_some_and(|l| toolbar::contains(&l, st.cur.0, st.cur.1)) {
+        if loupe && !over_bar(st) {
             draw_loupe(st, b);
         }
 
@@ -1195,7 +1334,7 @@ unsafe fn paint(hwnd: HWND) {
 
         if let Some(l) = toolbar_layout(st) {
             let can_undo = matches!(&st.mode, Mode::Edit(e) if !e.shapes.is_empty());
-            let look = toolbar::Look { tool: st.tool, color: current_color(st), hover: st.hover, can_undo, picking: st.studio && st.picking };
+            let look = toolbar::Look { tool: st.tool, color: current_color(st), hover: st.hover, can_undo, picking: st.studio && st.picking, text: st.text_mode };
             toolbar::draw(b, &l, &look, st.scale);
         }
         draw_palette(st, b);
@@ -1210,7 +1349,16 @@ unsafe fn paint(hwnd: HWND) {
 }
 
 /// Petit rappel des touches à côté du curseur.
+/// Souris sur la barre d'outils ou la palette (leurs info-bulles suffisent).
+fn over_bar(st: &State) -> bool {
+    let (x, y) = st.cur;
+    toolbar_layout(st).is_some_and(|l| toolbar::contains(&l, x, y)) || (st.palette_open && palette_layout(st).is_some_and(|(a, _)| inside(&a, (x, y))))
+}
+
 unsafe fn draw_hint(st: &State, b: HDC, text: &str) {
+    if over_bar(st) {
+        return;
+    }
     let (x, y) = st.cur;
     let hint: Vec<u16> = format!(" {} ", crate::i18n::tr(text)).encode_utf16().collect();
     let font = make_font((12.0 * st.scale) as i32 + 2, FW_NORMAL as i32, "Segoe UI");
@@ -1366,6 +1514,11 @@ unsafe fn on_lbutton_up(hwnd: HWND) {
             if r.right - r.left <= 3 || r.bottom - r.top <= 3 {
                 return None;
             }
+            if st.text_mode {
+                // Texte de la zone : pixels d'origine, sans les dessins.
+                st.text_out = true;
+                return Some(st.full.crop(r.left, r.top, r.right - r.left, r.bottom - r.top));
+            }
             match &mut st.mode {
                 Mode::Edit(e) => {
                     rerender(e, &st.full);
@@ -1404,6 +1557,19 @@ unsafe fn on_lbutton_up(hwnd: HWND) {
     })
     .flatten();
     if let Some(r) = to_edit {
+        let text = with(|st| {
+            if !st.text_mode {
+                return false;
+            }
+            st.result = Some(st.full.crop(r.left, r.top, r.right - r.left, r.bottom - r.top));
+            st.text_out = true;
+            st.done = true;
+            true
+        })
+        .unwrap_or(false);
+        if text {
+            return;
+        }
         if with(|st| st.rect_only).unwrap_or(false) {
             with(|st| {
                 st.out_rect = Some(r);
@@ -1429,6 +1595,17 @@ unsafe fn on_key(hwnd: HWND, key: u16) {
     let selecting = with(|st| matches!(st.mode, Mode::Select { .. }) || (st.studio && st.picking)).unwrap_or(false);
     if key == b'S' as u16 && !ctrl && with(|st| st.studio).unwrap_or(false) {
         press(hwnd, Btn::Select);
+        return;
+    }
+    if key == b'O' as u16 && !ctrl {
+        // O : texte de la zone (OCR). Avant le tracé, la zone tracée donnera son texte.
+        let before = with(|st| matches!(st.mode, Mode::Select { .. })).unwrap_or(false);
+        if before {
+            with(|st| st.text_mode = !st.text_mode);
+            redraw(hwnd);
+        } else {
+            press(hwnd, Btn::Text);
+        }
         return;
     }
     if selecting && key == b'C' as u16 && !ctrl {
@@ -1553,29 +1730,33 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_MOUSEWHEEL => {
             // Molette : épaisseur du trait / taille du texte / taille des blocs de flou.
             let delta = ((wp >> 16) & 0xFFFF) as u16 as i16;
-            with(|st| st.size = (st.size + if delta > 0 { 1 } else { -1 }).clamp(1, 20));
+            with(|st| {
+                st.size = (st.size + if delta > 0 { 1 } else { -1 }).clamp(1, 20);
+                let h = annotate::text_height(st.size);
+                if let Mode::Edit(e) = &mut st.mode {
+                    if let Some(t) = &mut e.text {
+                        // Le texte garde son centre vertical en changeant de taille.
+                        t.at.1 += (t.height - h) / 2;
+                        t.height = h;
+                    }
+                }
+            });
             redraw(hwnd);
             0
         }
         WM_KEYDOWN => {
-            on_key(hwnd, wp as u16);
+            if !text_key(hwnd, wp as u16) {
+                on_key(hwnd, wp as u16);
+            }
             0
         }
-        WM_CTLCOLOREDIT => {
-            let info = with(|st| match &st.mode {
-                Mode::Edit(e) => e.text.as_ref().map(|t| (t.color, t.brush)),
-                _ => None,
-            })
-            .flatten();
-            if let Some((color, brush)) = info {
-                let dc = wp as HDC;
-                SetTextColor(dc, color);
-                let mut lb: LOGBRUSH = std::mem::zeroed();
-                GetObjectW(brush, std::mem::size_of::<LOGBRUSH>() as i32, &mut lb as *mut _ as _);
-                SetBkColor(dc, lb.lbColor);
-                return brush as LRESULT;
+        WM_CHAR => {
+            // Saisie de l'outil Texte : caractères imprimables seulement (Entrée, Échap, etc. à part).
+            let ch = wp as u16;
+            if ch >= 0x20 && ch != 0x7F {
+                edit_text(hwnd, |buf| buf.push(ch));
             }
-            DefWindowProcW(hwnd, msg, wp, lp)
+            0
         }
         WM_CLOSE => {
             finish(None);
@@ -1586,6 +1767,32 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 }
 
 /// Test automatique (`--selftest`) : ouvre la palette de la sélection en cours.
+/// Test automatique : outil Texte, clic en `p`, saisie de `s` (sans valider).
+pub fn test_type_text(p: (i32, i32), s: &str) {
+    unsafe {
+        let h = FindWindowW(wide("ScreenAppOverlay").as_ptr(), null());
+        if h.is_null() {
+            return;
+        }
+        with(|st| set_palette(st, false));
+        press(h, Btn::Tool(Tool::Text));
+        start_text(h, p);
+        edit_text(h, |b| b.extend(s.encode_utf16()));
+        UpdateWindow(h);
+    }
+}
+
+/// Test automatique : valide le texte en cours (Entrée).
+pub fn test_commit_text() {
+    unsafe {
+        let h = FindWindowW(wide("ScreenAppOverlay").as_ptr(), null());
+        if !h.is_null() {
+            text_key(h, VK_RETURN);
+            UpdateWindow(h);
+        }
+    }
+}
+
 /// Test automatique : trace la zone `r` (coordonnées de l'image) comme à la souris, puis relâche.
 pub fn test_pick(r: RECT) {
     unsafe {
@@ -1595,6 +1802,9 @@ pub fn test_pick(r: RECT) {
         }
         with(|st| {
             set_palette(st, false);
+            if st.studio {
+                st.picking = true;
+            }
             st.cur = (r.right - 1, r.bottom - 1);
             st.anchor = Some((r.left, r.top));
             if let Mode::Select { anchor } = &mut st.mode {
