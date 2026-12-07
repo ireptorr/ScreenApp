@@ -126,6 +126,12 @@ const LIGHT: Pal = Pal {
     dark: false,
 };
 
+/// Couleur au format de Windows (0x00BBGGRR).
+fn colorref(c: D2D1_COLOR_F) -> u32 {
+    let k = |v: f32| (v * 255.0).round() as u32;
+    k(c.b) << 16 | k(c.g) << 8 | k(c.r)
+}
+
 static LIGHT_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[allow(non_snake_case)]
@@ -146,6 +152,8 @@ pub fn apply_theme() {
             let dark: i32 = if light { 0 } else { 1 };
             DwmSetWindowAttribute(h, 20, &dark as *const i32 as _, 4);
             DwmSetWindowAttribute(h, 35, &P().bg_ref as *const u32 as _, 4);
+            let border = colorref(P().stroke);
+            DwmSetWindowAttribute(h, 34, &border as *const u32 as _, 4);
             with(|u| {
                 if !u.edit_brush.is_null() {
                     DeleteObject(u.edit_brush);
@@ -741,6 +749,9 @@ pub fn open(main: HWND, page: Option<Page>) {
         let dark: i32 = P().dark as i32;
         DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as _, 4);
         DwmSetWindowAttribute(hwnd, 35, &P().bg_ref as *const u32 as _, 4);
+        // Windows 11 : liseré de la fenêtre à la couleur des bordures de l'app.
+        let border = colorref(P().stroke);
+        DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as _, 4);
 
         windows_sys::Win32::UI::Shell::DragAcceptFiles(hwnd, 1);
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
@@ -1357,10 +1368,10 @@ pub fn test_titlebar(main: HWND, dir: &std::path::Path) -> Vec<(bool, String, St
         GetWindowRect(h, &mut wr);
         add(wr.right - wr.left >= mw && wr.bottom - wr.top >= mh, "Taille minimale", format!("{}x{} demandé 300x200", wr.right - wr.left, wr.bottom - wr.top));
         // Plus grande à la main : la page suit.
-        SetWindowPos(h, null_mut(), 0, 0, mw + (200.0 * s) as i32, mh + (120.0 * s) as i32, SWP_NOMOVE | SWP_NOZORDER);
+        SetWindowPos(h, null_mut(), 0, 0, mw + (60.0 * s) as i32, mh + (40.0 * s) as i32, SWP_NOMOVE | SWP_NOZORDER);
         pump(600);
         let (vw, vh) = VIEW.with(|v| v.get());
-        add((vw - (MIN_W + 200.0)).abs() < 2.0 && (vh - (MIN_H + 120.0)).abs() < 2.0, "Redimensionner : la page suit", format!("page {vw:.0}x{vh:.0} DIP"));
+        add((vw - (MIN_W + 60.0)).abs() < 2.0 && (vh - (MIN_H + 40.0)).abs() < 2.0, "Redimensionner : la page suit", format!("page {vw:.0}x{vh:.0} DIP (attendu {:.0}x{:.0})", MIN_W + 60.0, MIN_H + 40.0));
         save("fenetre-redimensionnee.png");
 
         // Fermer par le bouton.

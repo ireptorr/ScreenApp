@@ -284,6 +284,25 @@ unsafe fn tray_steps(r: &mut String, hwnd: HWND, dir: &Path) {
     crate::ui::test_tray_key(VK_ESCAPE);
     pump(200);
     line(r, !crate::ui::test_tray_open(), "Menu de l'icône : Échap le ferme", if crate::ui::test_tray_open() { "toujours ouvert" } else { "fermé" });
+    // Ouvert puis fermé plusieurs fois : la mémoire ne doit pas grimper (rien ne reste après fermeture).
+    let mb = |b: usize| b as f32 / 1_048_576.0;
+    let mut commits = Vec::new();
+    for _ in 0..6 {
+        crate::ui::test_tray_at(hwnd, sw - 60, sh - 10);
+        pump(250);
+        crate::ui::close_tray_menu();
+        crate::trim_memory();
+        pump(150);
+        let (private, _, commit) = crate::mem_counters();
+        commits.push((mb(private), mb(commit)));
+    }
+    let grow = commits[5].1 - commits[1].1;
+    line(
+        r,
+        grow < 1.0,
+        "Menu de l'icône ouvert et fermé 6 fois",
+        &format!("mémoire réservée {}", commits.iter().map(|(p, c)| format!("{c:.1} Mo ({p:.1})")).collect::<Vec<_>>().join(" → ")),
+    );
     idle(r, "au repos après le menu de l'icône");
     let _ = writeln!(r, "MODULES après le menu de l'icône : {}", gpu_modules());
     let _ = writeln!(r);
@@ -440,9 +459,11 @@ pub fn run(hwnd: HWND, dir: &Path) {
     unsafe { ocr_steps(&mut r) };
 
     // Barre de titre intégrée, puis menu de l'icône dessiné par l'app.
+    unsafe { idle(&mut r, "au repos avant le test de la barre de titre") };
     for (ok, what, detail) in crate::ui::test_titlebar(hwnd, dir) {
         line(&mut r, ok, &what, &detail);
     }
+    unsafe { idle(&mut r, "au repos après le test de la barre de titre") };
     unsafe { tray_steps(&mut r, hwnd, dir) };
 
     // Notifications : aperçu (2 tailles), icône standard, avertissement. Photo de l'écran après chacune.

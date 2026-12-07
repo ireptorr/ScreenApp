@@ -170,8 +170,7 @@ fn open_at(main: HWND, pt: POINT) -> bool {
         let round: i32 = 2; // DWMWCP_ROUND
         let rounded = DwmSetWindowAttribute(hwnd, 33, &round as *const i32 as _, 4) == 0;
         if rounded {
-            let st = P().stroke;
-            let border = ((st.b * 255.0) as u32) << 16 | ((st.g * 255.0) as u32) << 8 | (st.r * 255.0) as u32;
+            let border = colorref(P().stroke);
             DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as _, 4);
         }
         TRAY.with(|t| {
