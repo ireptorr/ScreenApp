@@ -74,7 +74,11 @@ unsafe extern "system" fn overlay_timer(_: HWND, _: u32, id: usize, _: u32) {
         5 => save_screen("overlay-texte-saisie.png"),
         6 => crate::overlay::test_commit_text(),
         7 => save_screen("overlay-texte-valide.png"),
-        8 => crate::overlay::test_pick(PICK),
+        8 => {
+            // Arrêté tout de suite : un tic de plus fermerait la sélection du test suivant.
+            windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(std::ptr::null_mut(), id);
+            crate::overlay::test_pick(PICK);
+        }
         _ => {
             windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(std::ptr::null_mut(), id);
             crate::overlay::cancel();
