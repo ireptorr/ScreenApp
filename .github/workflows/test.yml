@@ -55,6 +55,13 @@ jobs:
           if ($reg) { "OK    Entrée Applications : $($reg.DisplayName) $($reg.DisplayVersion)" | Tee-Object -FilePath install.txt -Append }
           else { "ÉCHEC Entrée Applications absente" | Tee-Object -FilePath install.txt -Append }
           Get-Process ScreenApp -ErrorAction SilentlyContinue | Stop-Process -Force
+          # Lancement normal (démarrage avec Windows, tâche planifiée) : l'app doit tenir debout.
+          $p = Start-Process $exe -ArgumentList '--tray' -PassThru
+          Start-Sleep -Seconds 6
+          if ($p.HasExited) { "ÉCHEC Lancement normal : ScreenApp s'est arrêtée (code $($p.ExitCode))" | Tee-Object -FilePath install.txt -Append }
+          else { "OK    Lancement normal : ScreenApp tourne toujours après 6 s" | Tee-Object -FilePath install.txt -Append }
+          Get-Process WerFault -ErrorAction SilentlyContinue | ForEach-Object { "ÉCHEC Rapport de plantage Windows ouvert" | Tee-Object -FilePath install.txt -Append }
+          Get-Process ScreenApp -ErrorAction SilentlyContinue | Stop-Process -Force
       - name: Auto-test
         shell: pwsh
         run: |

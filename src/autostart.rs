@@ -118,30 +118,28 @@ mod task {
     use windows::Win32::System::Com::*;
     use windows::Win32::System::TaskScheduler::*;
 
-    struct Com(bool);
-    impl Drop for Com {
-        fn drop(&mut self) {
-            if self.0 {
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
+    /// COM reste initialisé sur le fil (jamais CoUninitialize) : relâcher une interface après
+    /// CoUninitialize appellerait une DLL déchargée, ce qui plantait ScreenApp au lancement.
+    struct Com;
 
-    fn root() -> Option<(Com, ITaskFolder)> {
+    fn root() -> Option<(ITaskFolder, Com)> {
         unsafe {
-            let com = Com(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let com = Com;
             let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER).ok()?;
             let none = VARIANT::default();
             svc.Connect(&none, &none, &none, &none).ok()?;
             let folder = svc.GetFolder(&BSTR::from("\\")).ok()?;
-            Some((com, folder))
+            drop(svc);
+            Some((folder, com))
         }
     }
 
-    fn get(name: &str) -> Option<(Com, IRegisteredTask)> {
-        let (com, folder) = root()?;
-        let t = unsafe { folder.GetTask(&BSTR::from(name)) }.ok()?;
-        Some((com, t))
+    fn get(name: &str) -> Option<(IRegisteredTask, Com)> {
+        let (folder, com) = root()?;
+        let t = unsafe { folder.GetTask(&BSTR::from(name)) }.ok();
+        drop(folder);
+        Some((t?, com))
     }
 
     pub fn exists(name: &str) -> bool {
@@ -150,7 +148,7 @@ mod task {
 
     /// Programme lancé par la tâche, ou None si elle n'existe pas.
     pub fn command(name: &str) -> Option<String> {
-        let (_com, t) = get(name)?;
+        let (t, _com) = get(name)?;
         let xml = unsafe { t.Xml() }.ok()?.to_string();
         let a = xml.find("<Command>")? + "<Command>".len();
         let b = a + xml[a..].find("</Command>")?;
@@ -159,7 +157,7 @@ mod task {
     }
 
     pub fn register(name: &str, xml: &str) -> Result<(), String> {
-        let (_com, folder) = root().ok_or("Planificateur de tâches indisponible")?;
+        let (folder, _com) = root().ok_or("Planificateur de tâches indisponible")?;
         let none = VARIANT::default();
         unsafe {
             folder.RegisterTask(&BSTR::from(name), &BSTR::from(xml), TASK_CREATE_OR_UPDATE.0, &none, &none, TASK_LOGON_INTERACTIVE_TOKEN, &none)
@@ -169,7 +167,7 @@ mod task {
     }
 
     pub fn delete(name: &str) -> Result<(), String> {
-        let Some((_com, folder)) = root() else { return Err("Planificateur de tâches indisponible".into()) };
+        let Some((folder, _com)) = root() else { return Err("Planificateur de tâches indisponible".into()) };
         match unsafe { folder.DeleteTask(&BSTR::from(name), 0) } {
             Ok(()) => Ok(()),
             // Tâche absente : rien à faire.
@@ -180,7 +178,7 @@ mod task {
 
     /// Lance la tâche (en administrateur, sans UAC : l'accord a été donné à sa création).
     pub fn run(name: &str) -> Result<(), String> {
-        let (_com, t) = get(name).ok_or("tâche absente")?;
+        let (t, _com) = get(name).ok_or("tâche absente")?;
         unsafe { t.Run(&VARIANT::default()) }.map(|_| ()).map_err(|e| format!("{:#010x} {}", e.code().0, e.message()))
     }
 }
