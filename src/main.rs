@@ -34,7 +34,7 @@ use upload::{Dest, Kind};
 use util::{copy_wide, loword, wide};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{CreateMutexW, Sleep};
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SNAPSHOT;
 use windows_sys::Win32::UI::Shell::*;
@@ -95,8 +95,34 @@ pub fn on_config_changed() {
     ui::refresh();
 }
 
+/// Passe la demande de ce lancement à l'instance déjà ouverte : fichier à envoyer
+/// (clic droit de l'Explorateur) ou fenêtre à rouvrir.
+unsafe fn forward(other: HWND, upload_arg: &Option<(String, String)>, background: bool) {
+    if other.is_null() {
+        return;
+    }
+    if let Some((dest, path)) = upload_arg {
+        // Clic droit « Envoyer avec ScreenApp » : on passe le fichier à l'instance déjà lancée.
+        let text: Vec<u16> = format!("{dest}\n{path}").encode_utf16().collect();
+        let cds = windows_sys::Win32::System::DataExchange::COPYDATASTRUCT {
+            dwData: COPYDATA_UPLOAD,
+            cbData: (text.len() * 2) as u32,
+            lpData: text.as_ptr() as _,
+        };
+        SendMessageW(other, WM_COPYDATA, 0, &cds as *const _ as isize);
+    } else if !background {
+        AllowSetForegroundWindow(u32::MAX); // ASFW_ANY
+        PostMessageW(other, WM_COMMAND, CMD_OPEN, 0);
+    }
+}
+
 fn main() {
     log::install_panic_hook();
+    // Relance en administrateur demandée par ScreenApp elle-même (une fenêtre UAC) pour créer
+    // ou retirer la tâche de démarrage.
+    if let Some(mode) = std::env::args().skip_while(|a| a != "--admin-task").nth(1) {
+        std::process::exit(autostart::admin_task(&mode));
+    }
     let upload_arg = shellmenu::args();
     let background = std::env::args().any(|a| a == "--tray") || upload_arg.is_some();
     unsafe {
@@ -105,20 +131,33 @@ fn main() {
         let shooting = std::env::args().any(|a| a == "--shots" || a == "--selftest");
         if !shooting && (mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS) {
             let other = FindWindowW(wide("ScreenAppMain").as_ptr(), null());
-            if let (false, Some((dest, path))) = (other.is_null(), &upload_arg) {
-                // Clic droit « Envoyer avec ScreenApp » : on passe le fichier à l'instance déjà lancée.
-                let text: Vec<u16> = format!("{dest}\n{path}").encode_utf16().collect();
-                let cds = windows_sys::Win32::System::DataExchange::COPYDATASTRUCT {
-                    dwData: COPYDATA_UPLOAD,
-                    cbData: (text.len() * 2) as u32,
-                    lpData: text.as_ptr() as _,
-                };
-                SendMessageW(other, WM_COPYDATA, 0, &cds as *const _ as isize);
-            } else if !other.is_null() && !background {
-                AllowSetForegroundWindow(u32::MAX); // ASFW_ANY
-                PostMessageW(other, WM_COMMAND, CMD_OPEN, 0);
-            }
+            forward(other, &upload_arg, background);
             return;
+        }
+        // Démarrage avec Windows en administrateur : si la tâche planifiée existe, c'est elle qui
+        // lance ScreenApp (en admin, sans UAC) et ce processus lui passe simplement la demande.
+        let mut mutex = mutex;
+        if !shooting {
+            if let autostart::Launch::ViaTask = autostart::on_launch() {
+                CloseHandle(mutex);
+                if autostart::run_task() {
+                    for _ in 0..100 {
+                        let other = FindWindowW(wide("ScreenAppMain").as_ptr(), null());
+                        if !other.is_null() {
+                            Sleep(300); // le temps qu'elle accepte les messages de ce processus
+                            forward(other, &upload_arg, background);
+                            return;
+                        }
+                        Sleep(100);
+                    }
+                    log::line("ScreenApp n'a pas démarré via la tâche planifiée : lancement normal");
+                }
+                mutex = CreateMutexW(null(), 1, wide("Local\\ScreenAppSingleInstance").as_ptr());
+                if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+                    forward(FindWindowW(wide("ScreenAppMain").as_ptr(), null()), &upload_arg, background);
+                    return;
+                }
+            }
         }
         enable_dark_menus();
 
@@ -146,6 +185,11 @@ fn main() {
             return;
         }
         MAIN.store(hwnd as isize, Relaxed);
+        // En administrateur, Windows bloque les messages des processus normaux (UIPI) : on laisse
+        // passer ceux d'un second lancement, de l'icône, de l'Explorateur et de l'installateur.
+        for m in [WM_COPYDATA, WM_COMMAND, WM_TRAY, TASKBAR_CREATED.with(|t| t.get())] {
+            ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, null_mut());
+        }
 
         let shots = std::env::args().skip_while(|a| a != "--shots").nth(1);
         let selftest = std::env::args().skip_while(|a| a != "--selftest").nth(1);
@@ -865,6 +909,13 @@ pub fn test_upload(kind: Kind) {
 }
 
 unsafe fn open_path(path: &str) {
+    if autostart::is_elevated() {
+        // En administrateur, le navigateur ou la visionneuse s'ouvriraient eux aussi en admin :
+        // l'Explorateur (sans droits) les lance à notre place.
+        let arg = wide(&format!("\"{path}\""));
+        ShellExecuteW(null_mut(), wide("open").as_ptr(), wide("explorer.exe").as_ptr(), arg.as_ptr(), null(), SW_SHOWNORMAL);
+        return;
+    }
     let p = wide(path);
     ShellExecuteW(null_mut(), wide("open").as_ptr(), p.as_ptr(), null(), null(), SW_SHOWNORMAL);
 }

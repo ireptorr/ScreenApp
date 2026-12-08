@@ -49,6 +49,12 @@ VIAddVersionKey "LegalCopyright" "ScreenApp"
 
 ; Ferme une version déjà lancée (nouvelle ou ancienne) avant de copier les fichiers.
 !macro CloseApp
+  ; ScreenApp peut tourner en administrateur (taskkill sans droits échouerait) : on lui demande
+  ; d'abord de se fermer elle-même (WM_COMMAND, CMD_QUIT = 14).
+  FindWindow $0 "ScreenAppMain"
+  IntCmp $0 0 +3
+    SendMessage $0 0x0111 14 0 /TIMEOUT=3000
+    Sleep 600
   nsExec::Exec 'taskkill /IM ScreenApp.exe /F'
   nsExec::Exec 'taskkill /IM capt.exe /F'
   Sleep 400
@@ -87,13 +93,18 @@ Section "Raccourci sur le Bureau" SecDesktop
 SectionEnd
 
 Section "Lancer au démarrage de Windows" SecStartup
+  ; Déjà réglé en administrateur (tâche planifiée) : la clé Run ferait un double lancement.
+  nsExec::Exec 'schtasks /Query /TN "${APP}"'
+  Pop $0
+  StrCmp $0 "0" startup_done
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP}" '"$INSTDIR\${EXE}" --tray'
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Capt"
+  startup_done:
 SectionEnd
 
 LangString DESC_MAIN ${LANG_FRENCH} "L'application elle-même (environ 500 Ko)."
 LangString DESC_DESKTOP ${LANG_FRENCH} "Ajoute une icône ScreenApp sur le Bureau."
-LangString DESC_STARTUP ${LANG_FRENCH} "ScreenApp démarre en silence avec Windows, prête à capturer."
+LangString DESC_STARTUP ${LANG_FRENCH} "ScreenApp démarre en silence avec Windows, en administrateur pour que ses raccourcis marchent aussi dans les jeux et les applis admin (Windows le demande une seule fois)."
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} $(DESC_MAIN)
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} $(DESC_DESKTOP)
@@ -120,6 +131,16 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${APP}.lnk"
   Delete "$DESKTOP\${APP}.lnk"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP}"
+  ; Tâche de démarrage en administrateur : la retirer peut demander l'accord de Windows.
+  nsExec::Exec 'schtasks /Query /TN "${APP}"'
+  Pop $0
+  StrCmp $0 "0" 0 task_done
+    nsExec::Exec 'schtasks /Delete /TN "${APP}" /F'
+    Pop $0
+    StrCmp $0 "0" task_done
+    IfSilent task_done
+    ExecShellWait "runas" "$SYSDIR\schtasks.exe" '/Delete /TN "${APP}" /F' SW_HIDE
+  task_done:
   DeleteRegKey HKCU "${UNINST_KEY}"
   DeleteRegKey HKCU "Software\Classes\*\shell\${APP}"
   DeleteRegKey HKCU "Software\${APP}"

@@ -754,6 +754,10 @@ pub fn open(main: HWND, page: Option<Page>) {
         DwmSetWindowAttribute(hwnd, 34, &border as *const u32 as _, 4);
 
         windows_sys::Win32::UI::Shell::DragAcceptFiles(hwnd, 1);
+        // ScreenApp en administrateur : le glisser-déposer depuis l'Explorateur doit passer l'UIPI.
+        for m in [WM_DROPFILES, WM_COPYDATA, 0x0049 /* WM_COPYGLOBALDATA */] {
+            ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, null_mut());
+        }
         let dpi = GetDpiForWindow(hwnd).max(96) as f32;
         let welcome = !config::get().welcome_done;
         UI.with(|u| {

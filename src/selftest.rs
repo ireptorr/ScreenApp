@@ -402,6 +402,10 @@ pub fn run(hwnd: HWND, dir: &Path) {
     let reg = crate::shellmenu::installed();
     line(&mut r, reg, "Clic droit « Envoyer avec ScreenApp »", if reg { "clé présente" } else { "clé absente" });
 
+    // Démarrage avec Windows en administrateur (tâche planifiée).
+    let (ok, detail) = crate::autostart::selftest();
+    line(&mut r, ok, "Tâche « démarrer en administrateur »", &detail);
+
     // Corbeille.
     let tmp = std::env::temp_dir().join("screenapp-selftest.txt");
     let _ = std::fs::write(&tmp, "test");
