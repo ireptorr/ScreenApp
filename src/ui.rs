@@ -1800,7 +1800,7 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
     // Carte « destination ».
     p.section("Enregistrement", R::new(r.x, CONTENT_Y, r.w, 16.0));
     let card = R::new(r.x, CONTENT_Y + 22.0, r.w, 3.0 * 60.0 + 8.0);
-    mark(2, card);
+    mark(2, R::new(card.x, CONTENT_Y, card.w, card.y + card.h - CONTENT_Y)); // libellé compris : le cadre de la visite ne le coupe pas
     p.card(card);
     let row_h = 60.0;
     let mut y = card.y + 4.0;
@@ -1886,11 +1886,12 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
         if p.hovering(cell, a) {
             p.fill(cell.inset(4.0, 4.0), R_CTRL, P().card_hover);
         }
-        p.left(title, &p.f.body_bold, R::new(cell.x + 16.0, cell.y + 9.0, cell.w - 84.0, 20.0), P().text);
-        p.left(desc, &p.f.small, R::new(cell.x + 16.0, cell.y + 29.0, cell.w - 84.0, 24.0), P().muted);
-        p.toggle(R::new(cell.x + cell.w - 76.0, cell.y, 60.0, rh), on, a);
+        // Retrait de 20 comme la carte du dessus : textes et interrupteurs alignés d'une carte à l'autre.
+        p.left(title, &p.f.body_bold, R::new(cell.x + 20.0, cell.y + 9.0, cell.w - 88.0, 20.0), P().text);
+        p.left(desc, &p.f.small, R::new(cell.x + 20.0, cell.y + 29.0, cell.w - 88.0, 24.0), P().muted);
+        p.toggle(R::new(cell.x + cell.w - 80.0, cell.y, 60.0, rh), on, a);
         if line < 2 {
-            p.separator(cell.x + 16.0, cell.y + rh, cell.w - 32.0);
+            p.separator(cell.x + 20.0, cell.y + rh, cell.w - 40.0);
         }
         // Toute la ligne est cliquable.
         p.hits.insert(0, (cell, a));
@@ -1956,7 +1957,7 @@ unsafe fn draw_upload(
     let row_h = 62.0;
     p.section("Destinations", R::new(r.x, CONTENT_Y, r.w, 16.0));
     let card = R::new(r.x, CONTENT_Y + 22.0, r.w, 3.0 * row_h + 8.0);
-    mark(4, card);
+    mark(4, R::new(card.x, CONTENT_Y, card.w, card.y + card.h - CONTENT_Y));
     p.card(card);
     let rows = [
         (0u8, IC_CAMERA, "Images", "Captures d'écran", &c.image_dest),
