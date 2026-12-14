@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const ACCENT: u32 = 0x0042A9FC;
+pub(crate) const ACCENT: u32 = 0x0042A9FC; // ACCENT #FCA942
 
 const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     (b << 16) | (g << 8) | r
@@ -31,12 +31,19 @@ const SWATCHES: [u32; 12] = [
     rgb(0xFF, 0xFF, 0xFF), rgb(0x9C, 0xA3, 0xAF), rgb(0x37, 0x41, 0x51), rgb(0x00, 0x00, 0x00),
 ];
 
-// Couleurs de la palette (tokens DESIGN.md en COLORREF 0x00BBGGRR).
-const PAL_BG: u32 = 0x00141719; // CARD #191714
-const PAL_STROKE: u32 = 0x0025292D; // STROKE #2D2925
-const PAL_FIELD: u32 = 0x001A1D21; // CARD_HOVER #211D1A
-const PAL_TEXT: u32 = 0x00EAEEF1; // TEXT
-const PAL_MUTED: u32 = 0x007E858A; // SUBTLE
+// Tokens DESIGN.md en COLORREF (0x00BBGGRR) pour la capture : sélection, loupe, palette
+// et barre d'outils (src/toolbar.rs). La capture reste en thème sombre.
+pub(crate) const PAL_BG: u32 = 0x00141719; // CARD #191714
+pub(crate) const PAL_STROKE: u32 = 0x0025292D; // STROKE #2D2925
+pub(crate) const PAL_FIELD: u32 = 0x001A1D21; // CARD_HOVER #211D1A
+pub(crate) const PAL_TEXT: u32 = 0x00EAEEF1; // TEXT #F1EEEA
+pub(crate) const PAL_ICON: u32 = 0x00A3AAAF; // MUTED #AFAAA3
+pub(crate) const PAL_SUBTLE: u32 = 0x007E858A; // SUBTLE #8A857E
+pub(crate) const PAL_ON_ACCENT: u32 = 0x000D141D; // ON_ACCENT #1D140D
+pub(crate) const PAL_ACCENT_SOFT: u32 = 0x000C2235; // ACCENT_SOFT #35220C
+// Liseré noir + blanc autour d'une forme : lisible sur n'importe quel contenu d'écran.
+const EDGE_DARK: u32 = 0x00000000;
+const EDGE_LIGHT: u32 = 0x00FFFFFF;
 
 /// Ce qu'on peut cliquer dans la palette.
 #[derive(Clone, Copy, PartialEq)]
@@ -180,7 +187,7 @@ unsafe fn grow(r: &RECT, d: i32) -> RECT {
 /// Anneau blanc cerclé de noir (repère lisible sur toutes les couleurs).
 unsafe fn ring(b: HDC, cx: i32, cy: i32, rad: i32) {
     let old_brush = SelectObject(b, GetStockObject(NULL_BRUSH));
-    for (w, c, r) in [(3, 0x00000000u32, rad), (1, 0x00FFFFFF, rad)] {
+    for (w, c, r) in [(3, EDGE_DARK, rad), (1, EDGE_LIGHT, rad)] {
         let pen = CreatePen(PS_SOLID, w, c);
         let op = SelectObject(b, pen);
         Ellipse(b, cx - r, cy - r, cx + r + 1, cy + r + 1);
@@ -218,7 +225,7 @@ unsafe fn draw_palette(st: &State, b: HDC) {
                 if let PalHit::Recent(_) = hit {
                     if r.left - area.left < (20.0 * st.scale) as i32 {
                         let lr = RECT { left: r.left, top: r.top - (20.0 * st.scale) as i32, right: area.right - 10, bottom: r.top - (2.0 * st.scale) as i32 };
-                        pal_text(b, st, lr, &crate::i18n::tr("Récentes"), PAL_MUTED, 11.0, DT_LEFT);
+                        pal_text(b, st, lr, &crate::i18n::tr("Récentes"), PAL_SUBTLE, 11.0, DT_LEFT);
                     }
                 }
             }
@@ -226,7 +233,7 @@ unsafe fn draw_palette(st: &State, b: HDC) {
                 frame(b, &r, PAL_STROKE);
                 if r.left - area.left < (20.0 * st.scale) as i32 {
                     let lr = RECT { left: r.left, top: r.top - (20.0 * st.scale) as i32, right: area.right - 10, bottom: r.top - (2.0 * st.scale) as i32 };
-                    pal_text(b, st, lr, &crate::i18n::tr("Récentes"), PAL_MUTED, 11.0, DT_LEFT);
+                    pal_text(b, st, lr, &crate::i18n::tr("Récentes"), PAL_SUBTLE, 11.0, DT_LEFT);
                 }
             }
             PalHit::Sv => {
@@ -266,8 +273,8 @@ unsafe fn draw_palette(st: &State, b: HDC) {
                 BitBlt(b, r.left, r.top, w, hh, surf.dc, 0, 0, SRCCOPY);
                 let mx = r.left + (h / 360.0 * (w - 1) as f32) as i32;
                 let m = RECT { left: mx - 3, top: r.top - 3, right: mx + 4, bottom: r.bottom + 3 };
-                frame(b, &m, 0x00000000);
-                frame(b, &grow(&m, -1), 0x00FFFFFF);
+                frame(b, &m, EDGE_DARK);
+                frame(b, &grow(&m, -1), EDGE_LIGHT);
             }
             PalHit::Hex => {
                 // Aperçu de la couleur à gauche du champ.
@@ -1325,7 +1332,7 @@ unsafe fn paint(hwnd: HWND) {
             let lx = r.left.min(st.w - sz.cx).max(0);
             FillRect(b, &RECT { left: lx, top: ly, right: lx + sz.cx, bottom: ly + sz.cy }, accent);
             SetBkMode(b, TRANSPARENT as _);
-            SetTextColor(b, 0x000D141D);
+            SetTextColor(b, PAL_ON_ACCENT);
             TextOutW(b, lx, ly, label.as_ptr(), label.len() as i32);
             SelectObject(b, of);
             DeleteObject(font);
@@ -1369,11 +1376,11 @@ unsafe fn draw_hint(st: &State, b: HDC, text: &str) {
     // Sous le curseur à gauche, pour ne pas croiser la loupe (en bas à droite).
     let hx = if x - off - sz.cx >= 0 { x - off - sz.cx } else { x + off };
     let hy = if y + off + sz.cy < st.h { y + off } else { y - off - sz.cy };
-    let bg = CreateSolidBrush(0x00141719);
+    let bg = CreateSolidBrush(PAL_BG);
     FillRect(b, &RECT { left: hx, top: hy, right: hx + sz.cx, bottom: hy + sz.cy + 4 }, bg);
     DeleteObject(bg);
     SetBkMode(b, TRANSPARENT as _);
-    SetTextColor(b, 0x00EAEEF1);
+    SetTextColor(b, PAL_TEXT);
     TextOutW(b, hx, hy + 2, hint.as_ptr(), hint.len() as i32);
     SelectObject(b, of);
     DeleteObject(font);
@@ -1398,13 +1405,13 @@ unsafe fn draw_loupe(st: &State, b: HDC) {
     SetStretchBltMode(b, COLORONCOLOR);
     StretchBlt(b, x, y, size, size, st.bright.dc, cx - n / 2, cy - n / 2, n, n, SRCCOPY);
     // Grille légère + pixel central.
-    let grid = CreateSolidBrush(0x0025292D);
+    let grid = CreateSolidBrush(PAL_STROKE);
     for i in 1..n {
         FillRect(b, &RECT { left: x + i * z, top: y, right: x + i * z + 1, bottom: y + size }, grid);
         FillRect(b, &RECT { left: x, top: y + i * z, right: x + size, bottom: y + i * z + 1 }, grid);
     }
     DeleteObject(grid);
-    let white = CreateSolidBrush(0x00FFFFFF);
+    let white = CreateSolidBrush(EDGE_LIGHT);
     let c = n / 2;
     FrameRect(b, &RECT { left: x + c * z - 1, top: y + c * z - 1, right: x + (c + 1) * z + 1, bottom: y + (c + 1) * z + 1 }, white);
     DeleteObject(white);
@@ -1414,7 +1421,7 @@ unsafe fn draw_loupe(st: &State, b: HDC) {
     // Couleur + position.
     let i = ((cy * full.w + cx) * 4) as usize;
     let (pb, pg, pr) = if i + 2 < full.px().len() { (full.px()[i], full.px()[i + 1], full.px()[i + 2]) } else { (0, 0, 0) };
-    let bg = CreateSolidBrush(0x00141719);
+    let bg = CreateSolidBrush(PAL_BG);
     let lr = RECT { left: x, top: y + size + 2, right: x + size, bottom: y + size + 2 + label_h };
     FillRect(b, &lr, bg);
     DeleteObject(bg);
@@ -1426,7 +1433,7 @@ unsafe fn draw_loupe(st: &State, b: HDC) {
     let font = make_font((11.0 * st.scale) as i32 + 1, FW_NORMAL as i32, "Segoe UI");
     let of = SelectObject(b, font);
     SetBkMode(b, TRANSPARENT as _);
-    SetTextColor(b, 0x00EAEEF1);
+    SetTextColor(b, PAL_TEXT);
     let mut tr = RECT { left: lr.left + label_h, top: lr.top, right: lr.right, bottom: lr.bottom };
     let mut t = text.clone();
     DrawTextW(b, t.as_mut_ptr(), t.len() as i32, &mut tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
