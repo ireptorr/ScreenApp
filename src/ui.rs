@@ -49,6 +49,7 @@ struct Pal {
     stroke: D2D1_COLOR_F,
     field: D2D1_COLOR_F,
     off: D2D1_COLOR_F,
+    track: D2D1_COLOR_F, // bordure d'un interrupteur éteint (≥ 3:1, WCAG 1.4.11)
     text: D2D1_COLOR_F,
     muted: D2D1_COLOR_F,
     subtle: D2D1_COLOR_F,
@@ -77,6 +78,7 @@ const DARK: Pal = Pal {
     stroke: rgb(0x2D2925),
     field: rgb(0x090806),
     off: rgb(0x393530),
+    track: rgb(0x706B65),
     text: rgb(0xF1EEEA),
     muted: rgb(0xAFAAA3),
     subtle: rgb(0x8A857E),
@@ -106,11 +108,12 @@ const LIGHT: Pal = Pal {
     stroke: rgb(0xDCD7D0),
     field: rgb(0xF7F5F2),
     off: rgb(0xBFB8AF),
+    track: rgb(0x8C857C),
     text: rgb(0x1F1B17),
     muted: rgb(0x5E5850),
     subtle: rgb(0x6B645C),
-    accent: rgb(0x9C5708),
-    accent_hover: rgb(0x8E4F06),
+    accent: rgb(0x904F06),
+    accent_hover: rgb(0x7E4504),
     on_accent: rgb(0xFFFFFF),
     accent_soft: rgb(0xFCEFDD),
     good: rgb(0x18733C),
@@ -125,6 +128,12 @@ const LIGHT: Pal = Pal {
     text_ref: 0x00171B1F,
     dark: false,
 };
+
+// Couleurs fixes, identiques dans les deux thèmes.
+const LOGO_BG: D2D1_COLOR_F = rgb(0x24201C); // fond du logo, comme l'icône de l'app
+const LOGO_STROKE: D2D1_COLOR_F = rgb(0x3A342D);
+const SHADOW: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.3 }; // ombre portée des menus et de la bulle
+const SCRIM: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.62 }; // voile de la visite guidée
 
 /// Couleur au format de Windows (0x00BBGGRR).
 fn colorref(c: D2D1_COLOR_F) -> u32 {
@@ -184,6 +193,7 @@ fn windows_light_mode() -> bool {
 
 const R_CTRL: f32 = 6.0; // rayon des contrôles
 const R_CARD: f32 = 8.0; // rayon des cartes
+const CONTENT_Y: f32 = 108.0; // haut du contenu sous l'en-tête de page, identique sur toutes les pages
 
 // Taille de conception : la fenêtre ne descend pas en dessous, mais s'agrandit librement.
 const MIN_W: f32 = 900.0;
@@ -569,7 +579,7 @@ unsafe fn draw_menu(p: &mut Painter, m: &Menu) {
     // Tout clic hors de la liste la referme.
     p.hit(R::new(0.0, -TOP, win_w(), win_h() + TOP), Act::MenuClose);
     let r = menu_rect(m);
-    p.fill(R::new(r.x, r.y + 4.0, r.w, r.h), R_CARD, D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.28 });
+    p.fill(R::new(r.x, r.y + 4.0, r.w, r.h), R_CARD, SHADOW);
     p.fill(r, R_CARD, P().card);
     p.stroke(r, R_CARD, P().stroke, 1.0);
     let mut y = r.y + 4.0;
@@ -621,7 +631,6 @@ impl R {
 
 struct Fonts {
     title: IDWriteTextFormat,
-    h2: IDWriteTextFormat,
     body: IDWriteTextFormat,
     body_bold: IDWriteTextFormat,
     small: IDWriteTextFormat,
@@ -968,7 +977,6 @@ unsafe fn make_fonts(dw: &IDWriteFactory) -> Option<Fonts> {
     };
     Some(Fonts {
         title: mk(disp, DWRITE_FONT_WEIGHT_SEMI_BOLD, 24.0)?,
-        h2: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5)?,
         body: mk(ui, DWRITE_FONT_WEIGHT_NORMAL, 13.5)?,
         body_bold: mk(ui, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5)?,
         small: mk_desc(ui, 12.0)?,
@@ -1086,8 +1094,8 @@ impl Painter<'_> {
 
     /// Logo : carré graphite, viseur ambre (mêmes formes que l'icône de l'app).
     unsafe fn logo(&self, r: R) {
-        self.fill(r, r.w * 0.22, rgb(0x24201C));
-        self.stroke(r, r.w * 0.22, rgb(0x3A342D), 1.0);
+        self.fill(r, r.w * 0.22, LOGO_BG);
+        self.stroke(r, r.w * 0.22, LOGO_STROKE, 1.0);
         let Some(amber) = self.brush(P().accent) else { return };
         let s = r.w;
         let m = s * 0.24;
@@ -1120,7 +1128,7 @@ impl Painter<'_> {
             self.fill(track, 11.0, if hov { P().accent_hover } else { P().accent });
         } else {
             self.fill(track, 11.0, P().field);
-            self.stroke(track, 11.0, if hov { P().subtle } else { P().off }, 1.0);
+            self.stroke(track, 11.0, if hov { P().subtle } else { P().track }, 1.0);
         }
         let kx = if on { track.x + track.w - 11.0 } else { track.x + 11.0 };
         if let Some(b) = self.brush(if on { P().on_accent } else { P().muted }) {
@@ -1151,6 +1159,14 @@ impl Painter<'_> {
             }
             None => self.center(label, &self.f.body_bold, r.inset(8.0, 0.0), fg),
         }
+    }
+
+    /// Bouton secondaire d'une action qui ferme ou retire quelque chose : neutre au repos, DANGER au survol.
+    unsafe fn button_quiet_danger(&mut self, r: R, label: &str, a: Act) {
+        let hov = self.hit(r, a);
+        self.fill(r, R_CTRL, if hov { P().card_hover } else { P().card });
+        self.stroke(r, R_CTRL, if hov { P().danger } else { P().stroke }, 1.0);
+        self.center(label, &self.f.body_bold, r.inset(8.0, 0.0), if hov { P().danger } else { P().text });
     }
 
     /// Largeur réelle d'un texte (DirectWrite), pour centrer et ajuster.
@@ -1644,7 +1660,7 @@ unsafe fn draw_tour(p: &mut Painter, step: usize) {
     let Some(&(_, id, title, text)) = TOUR.get(step) else { return };
     let Some(t) = MARKS.with(|m| m.borrow().iter().find(|(i, _)| *i == id).map(|(_, r)| *r)) else { return };
     let t = t.inset(-6.0, -6.0);
-    let shade = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.62 };
+    let shade = SCRIM;
     let around = [
         R::new(0.0, -TOP, win_w(), (t.y + TOP).max(0.0)),
         R::new(0.0, t.y + t.h, win_w(), (win_h() - t.y - t.h).max(0.0)),
@@ -1671,7 +1687,7 @@ unsafe fn draw_tour(p: &mut Painter, step: usize) {
     };
     let b = R::new(bx, by, bw, bh);
     p.hit(b, Act::TourBlock);
-    p.fill(R::new(b.x, b.y + 4.0, b.w, b.h), R_CARD, D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.3 });
+    p.fill(R::new(b.x, b.y + 4.0, b.w, b.h), R_CARD, SHADOW);
     p.fill(b, R_CARD, P().card);
     p.stroke(b, R_CARD, P().accent, 1.0);
     let label = format!("{} {} / {}", crate::i18n::tr("Visite guidée"), step + 1, TOUR.len());
@@ -1697,7 +1713,7 @@ unsafe fn draw_tour(p: &mut Painter, step: usize) {
 
 unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
     page_header(p, r, "Accueil", "Une touche, une zone, c'est copié.");
-    let mut y = 108.0;
+    let mut y = CONTENT_Y;
 
     // Quatre actions, en liste : icône, nom, description, touche.
     p.section("Capturer", R::new(r.x, y, r.w, 16.0));
@@ -1754,15 +1770,36 @@ unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
     }
     y += 60.0 + 16.0;
 
-    if y + 20.0 < win_h() {
-        p.left("Pendant la capture : 1 à 6 pour dessiner, S pour sélectionner, O pour copier le texte, C pour copier une couleur.", &p.f.small, R::new(r.x, y, r.w, 36.0), P().subtle);
+    // Touches de la capture, dessinées comme les raccourcis ; la phrase seulement si la ligne ne tient pas.
+    if y + 28.0 < win_h() {
+        let lead = "Pendant la capture";
+        let keys = [("1-6", "dessiner"), ("S", "sélectionner"), ("O", "copier le texte"), ("C", "copier une couleur")];
+        let kw = |k: &str| p.measure(k, &p.f.key) + 16.0;
+        let total = p.measure(lead, &p.f.small_line)
+            + keys.iter().map(|(k, l)| 18.0 + kw(k) + 6.0 + p.measure(l, &p.f.small_line)).sum::<f32>();
+        if total <= r.w {
+            let lw = p.measure(lead, &p.f.small_line);
+            p.left(lead, &p.f.small_line, R::new(r.x, y, lw + 2.0, 24.0), P().subtle);
+            let mut x = r.x + lw;
+            for (k, l) in keys {
+                x += 18.0;
+                p.keycaps(R::new(x, y, kw(k), 24.0), k);
+                x += kw(k) + 6.0;
+                let tw = p.measure(l, &p.f.small_line);
+                p.left(l, &p.f.small_line, R::new(x, y, tw + 2.0, 24.0), P().muted);
+                x += tw;
+            }
+        } else {
+            p.left("Pendant la capture : 1 à 6 pour dessiner, S pour sélectionner, O pour copier le texte, C pour copier une couleur.", &p.f.small, R::new(r.x, y, r.w, 36.0), P().subtle);
+        }
     }
 }
 
 unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
     page_header(p, r, "Capture", "Où vont tes captures, dans quel format, et comment.");
     // Carte « destination ».
-    let card = R::new(r.x, 108.0, r.w, 3.0 * 60.0 + 8.0);
+    p.section("Enregistrement", R::new(r.x, CONTENT_Y, r.w, 16.0));
+    let card = R::new(r.x, CONTENT_Y + 22.0, r.w, 3.0 * 60.0 + 8.0);
     mark(2, card);
     p.card(card);
     let row_h = 60.0;
@@ -1826,8 +1863,8 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
         }
     }
 
-    // Tuiles d'options.
-    let tiles: [(&str, &str, bool, Act); 6] = [
+    // Options : une seule carte, deux colonnes de lignes séparées (pas de cartes dans la page).
+    let opts: [(&str, &str, bool, Act); 6] = [
         ("Barre de dessin dès l'appui", "Sinon, Maj pour dessiner.", c.capture_toolbar, Act::ToggleAnnotate),
         ("Son de capture", "Un petit déclic à chaque capture.", c.sound, Act::ToggleSound),
         ("Afficher le curseur", "La souris apparaît sur l'image.", c.cursor, Act::ToggleCursor),
@@ -1835,27 +1872,35 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
         ("Notifications", "Confirme captures et liens copiés.", c.notify, Act::ToggleNotify),
         ("Démarrer avec Windows", "En silence, prête à capturer.", crate::autostart::is_enabled(), Act::ToggleAutostart),
     ];
-    let gap = 12.0;
-    let tw = (r.w - gap) / 2.0;
-    let th = 64.0;
-    let ty = card.y + card.h + 16.0;
-    for (i, (title, desc, on, a)) in tiles.into_iter().enumerate() {
-        let t = R::new(r.x + (i % 2) as f32 * (tw + gap), ty + (i / 2) as f32 * (th + gap), tw, th);
-        let hov = p.hovering(t, a);
-        p.fill(t, R_CARD, if hov { P().card_hover } else { P().card });
-        p.stroke(t, R_CARD, P().stroke, 1.0);
-        p.left(title, &p.f.body_bold, R::new(t.x + 16.0, t.y + 12.0, t.w - 84.0, 20.0), P().text);
-        p.left(desc, &p.f.small, R::new(t.x + 16.0, t.y + 31.0, t.w - 84.0, 30.0), P().muted);
-        p.toggle(R::new(t.x + t.w - 76.0, t.y, 60.0, th), on, a);
-        // Toute la tuile est cliquable.
-        p.hits.insert(0, (t, a));
+    let sy = card.y + card.h + 22.0;
+    p.section("Options", R::new(r.x, sy, r.w, 16.0));
+    let rh = 56.0;
+    let list = R::new(r.x, sy + 22.0, r.w, 3.0 * rh);
+    p.card(list);
+    let cw = list.w / 2.0;
+    // Séparateur vertical entre les deux colonnes, en retrait comme les séparateurs de lignes.
+    p.fill(R::new(list.x + cw, list.y + 12.0, 1.0, list.h - 24.0), 0.0, P().stroke);
+    for (i, (title, desc, on, a)) in opts.into_iter().enumerate() {
+        let (col, line) = (i % 2, i / 2);
+        let cell = R::new(list.x + col as f32 * cw, list.y + line as f32 * rh, cw, rh);
+        if p.hovering(cell, a) {
+            p.fill(cell.inset(4.0, 4.0), R_CTRL, P().card_hover);
+        }
+        p.left(title, &p.f.body_bold, R::new(cell.x + 16.0, cell.y + 9.0, cell.w - 84.0, 20.0), P().text);
+        p.left(desc, &p.f.small, R::new(cell.x + 16.0, cell.y + 29.0, cell.w - 84.0, 24.0), P().muted);
+        p.toggle(R::new(cell.x + cell.w - 76.0, cell.y, 60.0, rh), on, a);
+        if line < 2 {
+            p.separator(cell.x + 16.0, cell.y + rh, cell.w - 32.0);
+        }
+        // Toute la ligne est cliquable.
+        p.hits.insert(0, (cell, a));
     }
 }
 
 unsafe fn draw_keys(p: &mut Painter, r: R, c: &config::Config, recording: Option<u8>) {
     page_header(p, r, "Raccourcis", "Clique sur une touche puis appuie sur la combinaison de ton choix.");
     let rh = 60.0;
-    let card = R::new(r.x, 104.0, r.w, 5.0 * rh + 12.0);
+    let card = R::new(r.x, CONTENT_Y, r.w, 5.0 * rh + 12.0);
     mark(3, card);
     p.card(card);
     let mut y = card.y + 4.0;
@@ -1909,12 +1954,13 @@ unsafe fn draw_upload(
     p.button(R::new(r.x + r.w - 190.0, 30.0, 190.0, 34.0), "Envoyer un fichier…", Some(IC_UPLOAD), true, Act::SendFile);
 
     let row_h = 62.0;
-    let card = R::new(r.x, 112.0, r.w, 3.0 * row_h + 8.0);
+    p.section("Destinations", R::new(r.x, CONTENT_Y, r.w, 16.0));
+    let card = R::new(r.x, CONTENT_Y + 22.0, r.w, 3.0 * row_h + 8.0);
     mark(4, card);
     p.card(card);
     let rows = [
         (0u8, IC_CAMERA, "Images", "Captures d'écran", &c.image_dest),
-        (1u8, IC_VIDEO, "Fichiers et vidéos", "Envoyer un fichier…", &c.file_dest),
+        (1u8, IC_VIDEO, "Fichiers et vidéos", "Clic droit dans l'Explorateur", &c.file_dest),
         (2u8, IC_PASTE, "Texte", "Texte du presse-papiers", &c.text_dest),
     ];
     let mut y = card.y + 4.0;
@@ -1969,10 +2015,11 @@ unsafe fn draw_upload(
         y += 40.0;
     }
 
-    // Hébergeurs personnalisés.
-    p.left("Hébergeurs personnalisés", &p.f.h2, R::new(r.x, y, 300.0, 30.0), P().text);
-    p.button(R::new(r.x + r.w - 170.0, y - 2.0, 170.0, 32.0), "Importer un .sxcu…", None, false, Act::ImportSxcu);
-    y += 38.0;
+    // Hébergeurs personnalisés : même libellé de section que le reste de l'app, bouton aligné sur lui.
+    y += 8.0;
+    p.section("Hébergeurs personnalisés", R::new(r.x, y, r.w - 180.0, 16.0));
+    p.button(R::new(r.x + r.w - 170.0, y - 8.0, 170.0, 32.0), "Importer un .sxcu…", None, false, Act::ImportSxcu);
+    y += 34.0;
     if customs.is_empty() {
         p.left(
             "Ton hébergeur propose un fichier .sxcu (souvent « config ShareX ») ? Glisse-le dans cette fenêtre ou importe-le : il sera prêt à l'emploi.",
@@ -2024,13 +2071,13 @@ unsafe fn draw_history(
         p.button(R::new(r.x + r.w - 110.0, 30.0, 110.0, 32.0), "Effacer", None, false, Act::HistClear);
     }
     if items.is_empty() {
-        let card = R::new(r.x, 108.0, r.w, 120.0);
+        let card = R::new(r.x, CONTENT_Y, r.w, 120.0);
         p.card(card);
         p.center("Rien pour l'instant : tes prochaines captures apparaîtront ici.", &p.f.body, card, P().muted);
         return;
     }
     let rh = 64.0;
-    let mut y = 104.0;
+    let mut y = CONTENT_Y;
     for (i, e) in items.iter().enumerate() {
         if y + rh > win_h() - 12.0 {
             break;
@@ -2057,18 +2104,19 @@ unsafe fn draw_history(
         // Boutons à droite d'abord : le nom prend toute la place qui reste.
         let mut bx = row.x + row.w - 12.0;
         let by = row.y + (row.h - 32.0) / 2.0;
+        // Emplacements fixes : un bouton absent laisse sa place vide, les colonnes restent alignées.
         bx -= 32.0;
         p.button(R::new(bx, by, 32.0, 32.0), "", Some(IC_DELETE), false, Act::HistDelete(i));
+        bx -= 40.0;
         if exists {
-            bx -= 40.0;
             p.button(R::new(bx, by, 32.0, 32.0), "", Some(IC_FOLDER), false, Act::HistFolder(i));
         }
+        bx -= 40.0;
         if !e.link.is_empty() {
-            bx -= 40.0;
             p.button(R::new(bx, by, 32.0, 32.0), "", Some(IC_LINK), false, Act::HistCopy(i));
         }
+        bx -= 80.0;
         if exists {
-            bx -= 80.0;
             p.button(R::new(bx, by, 72.0, 32.0), "Ouvrir", None, false, Act::HistOpen(i));
         }
         let tx = row.x + 94.0;
@@ -2082,7 +2130,7 @@ unsafe fn draw_history(
 
 unsafe fn draw_about(p: &mut Painter, r: R) {
     page_header(p, r, "À propos", "Un outil de capture qui ne se fait pas remarquer.");
-    let card = R::new(r.x, 108.0, r.w, 170.0);
+    let card = R::new(r.x, CONTENT_Y, r.w, 170.0);
     p.card(card);
     p.logo(R::new(card.x + 24.0, card.y + 24.0, 64.0, 64.0));
     p.left("ScreenApp", &p.f.title, R::new(card.x + 116.0, card.y + 24.0, 300.0, 36.0), P().text);
@@ -2121,7 +2169,7 @@ unsafe fn draw_about(p: &mut Painter, r: R) {
     let by = card.y + 120.0;
     p.button(R::new(card.x + 24.0, by, 150.0, 34.0), "Code source", Some(IC_LINK), false, Act::GitHub);
     p.button(R::new(card.x + 186.0, by, 170.0, 34.0), "Journal d'erreurs", None, false, Act::OpenLog);
-    p.button(R::new(card.x + card.w - 174.0, by, 150.0, 34.0), "Quitter ScreenApp", None, false, Act::Quit);
+    p.button_quiet_danger(R::new(card.x + card.w - 174.0, by, 150.0, 34.0), "Quitter ScreenApp", Act::Quit);
 
     // Apparence : langue et thème.
     let c = config::get();

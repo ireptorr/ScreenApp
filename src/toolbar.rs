@@ -145,7 +145,7 @@ unsafe fn with_pen(dc: HDC, color: u32, w: i32, f: impl FnOnce()) {
 }
 
 unsafe fn glyph(dc: HDC, r: &RECT, text: &str, color: u32, size: i32) {
-    let font = make_font(size, FW_NORMAL as i32, "Segoe UI Symbol");
+    let font = make_font(size, FW_NORMAL as i32, "Segoe MDL2 Assets");
     let of = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT as _);
     SetTextColor(dc, color);
@@ -167,12 +167,10 @@ pub struct Look {
 
 pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
     let s = |v: f32| (v * scale).round() as i32;
-    const BG: u32 = 0x00141719;
-    const FG: u32 = 0x00EAEEF1;
-    const ACCENT: u32 = 0x0042A9FC;
+    use crate::overlay::{ACCENT, PAL_ACCENT_SOFT, PAL_BG as BG, PAL_ICON, PAL_ON_ACCENT, PAL_STROKE, PAL_SUBTLE, PAL_TEXT as FG};
 
     let bg = CreateSolidBrush(BG);
-    let pen = CreatePen(PS_SOLID, 1, 0x0025292D);
+    let pen = CreatePen(PS_SOLID, 1, PAL_STROKE);
     let ob = SelectObject(dc, bg);
     let op = SelectObject(dc, pen);
     let rad = s(8.0);
@@ -186,14 +184,18 @@ pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
     for (b, r) in &l.buttons {
         let inner = RECT { left: r.left + s(2.0), top: r.top + s(2.0), right: r.right - s(2.0), bottom: r.bottom - s(2.0) };
         let active = if look.picking { *b == if look.text { Btn::Text } else { Btn::Select } } else { *b == Btn::Tool(look.tool) };
+        // Outil actif : fond ACCENT_SOFT bordé d'ambre. Seul « Capturer » garde l'aplat ambre.
         if active {
-            fill(dc, &inner, ACCENT);
+            fill(dc, &inner, PAL_ACCENT_SOFT);
+            let br = CreateSolidBrush(ACCENT);
+            FrameRect(dc, &inner, br);
+            DeleteObject(br);
         } else if look.hover == Some(*b) {
-            fill(dc, &inner, 0x00262B30);
+            fill(dc, &inner, PAL_STROKE);
         }
         let m = s(9.0);
         let (x0, y0, x1, y1) = (r.left + m, r.top + m, r.right - m, r.bottom - m);
-        let fg = if active { 0x000D141D } else if *b == Btn::Undo && !look.can_undo { 0x007E858A } else { FG };
+        let fg = if active { ACCENT } else if *b == Btn::Undo && !look.can_undo { PAL_SUBTLE } else { FG };
         match b {
             Btn::Select => {
                 // Coins de viseur, comme l'icône de l'app.
@@ -258,28 +260,30 @@ pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
                 DeleteObject(font);
             }
             Btn::Tool(Tool::Highlight) => {
-                fill(dc, &RECT { left: x0, top: y0 + s(4.0), right: x1, bottom: y1 - s(4.0) }, 0x0000C8FF);
+                // Pictogramme monochrome comme les autres outils (plus de jaune à côté de l'ambre).
+                fill(dc, &RECT { left: x0, top: y0 + s(4.0), right: x1, bottom: y1 - s(4.0) }, fg);
             }
             Btn::Tool(Tool::Blur) => {
                 let n = 3;
                 let cw = (x1 - x0) / n;
                 for i in 0..n {
                     for j in 0..n {
-                        let c = if (i + j) % 2 == 0 { fg } else { 0x00808080 };
+                        let c = if (i + j) % 2 == 0 { fg } else { PAL_SUBTLE };
                         fill(dc, &RECT { left: x0 + i * cw, top: y0 + j * cw, right: x0 + (i + 1) * cw, bottom: y0 + (j + 1) * cw }, c);
                     }
                 }
             }
             Btn::Color => {
                 let sw = RECT { left: x0, top: y0, right: x1, bottom: y1 };
-                fill(dc, &sw, 0x00909090);
+                fill(dc, &sw, PAL_ICON);
                 fill(dc, &RECT { left: x0 + 1, top: y0 + 1, right: x1 - 1, bottom: y1 - 1 }, look.color);
             }
-            Btn::Undo => glyph(dc, r, "\u{21B6}", fg, s(20.0)),
-            Btn::Cancel => glyph(dc, r, "\u{2715}", fg, s(16.0)),
+            // Glyphes de Segoe MDL2 Assets, la police d'icônes de Windows (comme le reste de l'app).
+            Btn::Undo => glyph(dc, r, "\u{E7A7}", fg, s(16.0)),
+            Btn::Cancel => glyph(dc, r, "\u{E711}", fg, s(14.0)),
             Btn::Ok => {
                 fill(dc, &inner, ACCENT);
-                glyph(dc, r, "\u{2713}", 0x000D141D, s(18.0));
+                glyph(dc, r, "\u{E73E}", PAL_ON_ACCENT, s(16.0));
             }
         }
     }
