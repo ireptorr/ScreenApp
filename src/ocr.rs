@@ -196,3 +196,12 @@ pub fn with_com<T>(f: impl FnOnce() -> T) -> T {
 pub fn run(img: Image) -> Result<String, String> {
     with_com(move || recognize(&img))
 }
+
+pub fn lab(i: &Image) -> Result<Vec<String>, String> {
+    let e = engine()?;
+    let w = DataWriter::new().unwrap();
+    w.WriteBytes(&i.px).unwrap();
+    let b = SoftwareBitmap::CreateCopyFromBuffer(&w.DetachBuffer().unwrap(), BitmapPixelFormat::Bgra8, i.w, i.h).unwrap();
+    let r = e.RecognizeAsync(&b).unwrap().get().unwrap();
+    Ok(r.Lines().unwrap().into_iter().map(|l| l.Text().unwrap().to_string_lossy()).collect())
+}
