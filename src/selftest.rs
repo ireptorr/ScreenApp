@@ -537,7 +537,7 @@ unsafe fn paragraph_steps(r: &mut String, dir: &Path) {
         let _ = child.kill();
         let Some(full) = full else { continue };
         for (i, s) in sizes.iter().enumerate() {
-            let part = full.crop(0, i as i32 * 145, 800, 145);
+            let part = full.crop(0, i as i32 * 145, 800, if *s == 19 { 180 } else { 145 });
             let copy = part.clone();
             let blocks = std::thread::spawn(move || crate::translate::test_read(&copy)).join().unwrap_or_default();
             let got: Vec<&str> = blocks.iter().flat_map(|b| b.split_whitespace()).collect();
