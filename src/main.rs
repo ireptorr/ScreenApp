@@ -19,8 +19,11 @@ mod ocr;
 mod output;
 mod overlay;
 mod recorder;
+mod scroller;
 mod selftest;
+mod stitch;
 mod toolbar;
+mod translate;
 mod ui;
 mod update;
 mod upload;
@@ -420,6 +423,15 @@ fn start_ocr(hwnd: HWND, img: capture::Image) {
     });
 }
 
+/// Début d'un texte pour une notification (Windows coupe au-delà d'environ 200 caractères).
+fn excerpt(text: &str) -> String {
+    let mut s: String = text.chars().take(180).collect();
+    if s.len() < text.len() {
+        s.push('…');
+    }
+    s
+}
+
 /// Fin de lecture : le texte part dans le presse-papiers.
 unsafe fn ocr_done(hwnd: HWND, r: Result<String, String>) {
     match r {
@@ -427,12 +439,7 @@ unsafe fn ocr_done(hwnd: HWND, r: Result<String, String>) {
             output::copy_text(hwnd, &text);
             let lines = text.lines().count();
             log::line(&format!("Texte copié : {} caractères, {lines} ligne(s)", text.chars().count()));
-            // Début du texte dans la notification (Windows coupe au-delà d'environ 200 caractères).
-            let mut preview: String = text.chars().take(180).collect();
-            if preview.len() < text.len() {
-                preview.push('…');
-            }
-            notify(hwnd, "Texte copié", &preview, None);
+            notify(hwnd, "Texte copié", &excerpt(&text), None);
         }
         Ok(_) => notify_always(hwnd, "Aucun texte trouvé", "Essaie une zone plus grande ou un texte plus net."),
         Err(e) => {
@@ -641,7 +648,11 @@ unsafe fn in_menu_mode() -> bool {
 }
 
 unsafe fn do_capture(hwnd: HWND, mode: Mode) {
-    let region = mode == Mode::Region;
+    // Capture défilante en cours : le raccourci la termine.
+    if scroller::is_running() {
+        scroller::finish();
+        return;
+    }
     if BUSY.with(|b| b.replace(true)) {
         return;
     }
@@ -695,6 +706,21 @@ unsafe fn do_capture(hwnd: HWND, mode: Mode) {
             trim_memory();
             return;
         }
+        if let Some(r) = overlay::take_scroll_rect() {
+            log::line(&format!("Capture défilante de {}x{}", r.right - r.left, r.bottom - r.top));
+            BUSY.with(|b| b.set(false));
+            trim_memory();
+            scroller::start(hwnd, r);
+            return;
+        }
+        if let Some(text) = overlay::take_translation() {
+            output::copy_text(hwnd, &text);
+            log::line(&format!("Traduction copiée : {} caractères", text.chars().count()));
+            notify(hwnd, "Traduction copiée", &excerpt(&text), None);
+            BUSY.with(|b| b.set(false));
+            trim_memory();
+            return;
+        }
         if let Some(col) = overlay::take_picked_color() {
             let hex = format!("#{col:06X}");
             output::copy_text(hwnd, &hex);
@@ -704,54 +730,61 @@ unsafe fn do_capture(hwnd: HWND, mode: Mode) {
             log::line("Sélection annulée");
         }
         if let Some(img) = img.filter(|i| i.w > 0 && i.h > 0) {
-            if c.sound {
-                play_shutter();
-            }
-            let d = output::deliver(hwnd, &img, c.save.then_some(c.folder.as_str()), c.format, c.jpeg_quality);
-            log::line(&format!(
-                "Capture {}x{} livrée ; fichier : {}",
-                img.w,
-                img.h,
-                d.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "aucun".into())
-            ));
-            if d.save_error {
-                notify_always(hwnd, "Capture copiée", "Mais impossible d'enregistrer le fichier dans le dossier choisi.");
-            } else {
-                let opens = d.path.as_ref().map(|p| p.to_string_lossy().into_owned());
-                let text = match &d.path {
-                    Some(_) => format!("{} enregistrée.\nCliquer pour l'ouvrir.", d.name),
-                    None => "Prête à coller avec Ctrl+V.".to_string(),
-                };
-                // Envoi automatique : une seule notification, celle du lien.
-                if !(c.auto_upload && c.image_dest != Dest::None) {
-                    set_note_image(Some(img.fit(NOTE_PX, NOTE_PX)));
-                    notify(hwnd, "Capture copiée", &text, opens);
-                }
-            }
             let kind = match mode {
                 Mode::Region => "Zone",
                 Mode::Full => "Écran",
                 Mode::Window => "Fenêtre",
                 Mode::Text => "Zone",
             };
-            history::add(kind, &d.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), "", Some(&img));
-            if let Some(png) = d.data {
-                // Enregistrée : l'envoi relit le fichier, l'image encodée est libérée tout de suite.
-                let data = match d.path.as_deref().and_then(upload::Data::file) {
-                    Some(f) => f,
-                    None => upload::Data::Mem(png),
-                };
-                if c.auto_upload && c.image_dest != Dest::None {
-                    remember_upload_thumb(&d.name, Some(img.fit(NOTE_PX, NOTE_PX)));
-                    start_upload(hwnd, c.image_dest.clone(), Kind::Image, d.name.clone(), data.clone(), false);
-                }
-                LAST.with(|l| *l.borrow_mut() = Some(Last { name: d.name, data }));
-            }
+            deliver(hwnd, img, kind, None);
         }
     }
     BUSY.with(|b| b.set(false));
     trim_memory();
-    let _ = region;
+}
+
+/// Livre une image capturée : presse-papiers, fichier, historique, notification et envoi automatique.
+/// `note` remplace le texte habituel de la notification.
+unsafe fn deliver(hwnd: HWND, img: capture::Image, kind: &str, note: Option<&str>) {
+    let c = cfg();
+    if c.sound {
+        play_shutter();
+    }
+    let d = output::deliver(hwnd, &img, c.save.then_some(c.folder.as_str()), c.format, c.jpeg_quality);
+    log::line(&format!(
+        "Capture {}x{} livrée ; fichier : {}",
+        img.w,
+        img.h,
+        d.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "aucun".into())
+    ));
+    if d.save_error {
+        notify_always(hwnd, "Capture copiée", "Mais impossible d'enregistrer le fichier dans le dossier choisi.");
+    } else {
+        let opens = d.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let text = match &d.path {
+            _ if note.is_some() => note.unwrap_or_default().to_string(),
+            Some(_) => format!("{} enregistrée.\nCliquer pour l'ouvrir.", d.name),
+            None => "Prête à coller avec Ctrl+V.".to_string(),
+        };
+        // Envoi automatique : une seule notification, celle du lien.
+        if !(c.auto_upload && c.image_dest != Dest::None) {
+            set_note_image(Some(img.fit(NOTE_PX, NOTE_PX)));
+            notify(hwnd, "Capture copiée", &text, opens);
+        }
+    }
+    history::add(kind, &d.path.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), "", Some(&img));
+    if let Some(png) = d.data {
+        // Enregistrée : l'envoi relit le fichier, l'image encodée est libérée tout de suite.
+        let data = match d.path.as_deref().and_then(upload::Data::file) {
+            Some(f) => f,
+            None => upload::Data::Mem(png),
+        };
+        if c.auto_upload && c.image_dest != Dest::None {
+            remember_upload_thumb(&d.name, Some(img.fit(NOTE_PX, NOTE_PX)));
+            start_upload(hwnd, c.image_dest.clone(), Kind::Image, d.name.clone(), data.clone(), false);
+        }
+        LAST.with(|l| *l.borrow_mut() = Some(Last { name: d.name, data }));
+    }
 }
 
 /// Rectangle visible de la fenêtre au premier plan (sans l'ombre de Windows).
@@ -772,6 +805,10 @@ unsafe fn foreground_rect() -> Option<RECT> {
 unsafe fn toggle_gif(hwnd: HWND) {
     if recorder::is_running() {
         recorder::stop();
+        return;
+    }
+    if scroller::is_running() {
+        scroller::finish();
         return;
     }
     if BUSY.with(|b| b.replace(true)) {
@@ -1233,6 +1270,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if !ui::is_visible() {
                 trim_memory(); // vérification finie : WinHTTP rend sa mémoire
             }
+            0
+        }
+        scroller::WM_SCROLL_DONE => {
+            let done = *Box::from_raw(lp as *mut Option<scroller::Done>);
+            scroller::close();
+            match done {
+                Some(d) => {
+                    let note = d.still.then_some("Rien n'a défilé : seule la partie visible est capturée.");
+                    deliver(hwnd, d.image, "Défilante", note);
+                }
+                None => log::line("Capture défilante abandonnée"),
+            }
+            trim_memory();
             0
         }
         WM_OCR_DONE => {

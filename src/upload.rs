@@ -385,7 +385,7 @@ fn mime(name: &str) -> &'static str {
     }
 }
 
-fn urlencode(s: &str) -> String {
+pub fn urlencode(s: &str) -> String {
     let mut o = String::new();
     for b in s.bytes() {
         match b {

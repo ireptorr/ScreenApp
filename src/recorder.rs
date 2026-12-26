@@ -35,7 +35,7 @@ pub fn start(main: HWND, r: RECT) {
         return;
     }
     STOP.store(false, Relaxed);
-    unsafe { show_frame(r) };
+    FRAME_WND.store(unsafe { frame_window(r, "ScreenAppRecFrame", 0x004444EF) } as isize, Relaxed);
     let main = main as isize;
     let (w, h) = ((r.right - r.left).max(2) & !1, (r.bottom - r.top).max(2) & !1);
     let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, u16)>(8);
@@ -118,15 +118,16 @@ pub fn start(main: HWND, r: RECT) {
     let _ = failed;
 }
 
-/// Cadre autour de la zone : fenêtre rouge dont le centre est découpé (et ignorée par la souris).
-unsafe fn show_frame(r: RECT) {
+/// Cadre autour de la zone : fenêtre colorée dont le centre est découpé (et ignorée par la souris).
+/// Une classe par couleur : Windows garde celle de la première fenêtre.
+pub unsafe fn frame_window(r: RECT, class: &str, color: u32) -> HWND {
     let hinst = GetModuleHandleW(null());
-    let class = wide("ScreenAppRecFrame");
+    let class = wide(class);
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(DefWindowProcW),
         hInstance: hinst,
-        hbrBackground: CreateSolidBrush(0x004444EF),
+        hbrBackground: CreateSolidBrush(color),
         lpszClassName: class.as_ptr(),
         ..std::mem::zeroed()
     };
@@ -136,13 +137,13 @@ unsafe fn show_frame(r: RECT) {
     let hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE,
         class.as_ptr(),
-        wide("ScreenApp REC").as_ptr(),
+        wide("ScreenApp").as_ptr(),
         WS_POPUP,
         x, y, w, h,
         null_mut(), null_mut(), hinst, null(),
     );
     if hwnd.is_null() {
-        return;
+        return hwnd;
     }
     SetLayeredWindowAttributes(hwnd, 0, 230, LWA_ALPHA);
     let outer = CreateRectRgn(0, 0, w, h);
@@ -151,7 +152,7 @@ unsafe fn show_frame(r: RECT) {
     DeleteObject(inner);
     SetWindowRgn(hwnd, outer, 1); // la fenêtre devient propriétaire de la région
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    FRAME_WND.store(hwnd as isize, Relaxed);
+    hwnd
 }
 
 /// Retire le cadre (appelé sur le thread principal à la fin).

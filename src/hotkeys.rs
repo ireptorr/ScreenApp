@@ -105,6 +105,12 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
             return 1;
         }
 
+        // Capture défilante en cours : Échap la termine, l'app qui défile ne la voit pas.
+        if k.vkCode == VK_ESCAPE as u32 && crate::scroller::is_running() {
+            crate::scroller::finish();
+            return 1;
+        }
+
         if !injected && !PAUSED.load(Relaxed) {
             let mods = current_mods();
             for i in 0..N {

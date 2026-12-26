@@ -235,6 +235,318 @@ unsafe fn ocr_steps(r: &mut String) {
     let _ = writeln!(r);
 }
 
+/// Fenêtre anglaise au milieu d'un écran gris : titre, paragraphe, bouton, texte clair sur sombre.
+unsafe fn english_screen() -> Image {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let (w, h) = (1024, 768);
+    let dc = CreateCompatibleDC(std::ptr::null_mut());
+    let bi = crate::capture::bitmap_info(w, -h);
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+    let old = SelectObject(dc, bmp);
+    let fill = |r: RECT, c: u32| {
+        let b = CreateSolidBrush(c);
+        FillRect(dc, &r, b);
+        DeleteObject(b);
+    };
+    fill(RECT { left: 0, top: 0, right: w, bottom: h }, 0x00808080);
+    fill(RECT { left: 140, top: 160, right: 860, bottom: 420 }, 0x00FFFFFF);
+    fill(RECT { left: 140, top: 420, right: 860, bottom: 560 }, 0x00302018);
+    fill(RECT { left: 160, top: 350, right: 330, bottom: 392 }, 0x00C06010);
+    SetBkMode(dc, TRANSPARENT as _);
+    for (x, y, size, c, t) in [
+        (160, 176, 28, 0x00000000, "Welcome to the game"),
+        (160, 226, 18, 0x00404040, "You have been invited to join a new team. The match starts in five"),
+        (160, 252, 18, 0x00404040, "minutes, so please check your settings and make sure that your"),
+        (160, 278, 18, 0x00404040, "microphone is working before you enter the room."),
+        (184, 358, 18, 0x00FFFFFF, "Join now"),
+        (160, 440, 20, 0x00F0F0F0, "Do not turn off your computer"),
+        (160, 500, 20, 0x0040C0FF, "Your progress will be saved automatically"),
+    ] {
+        let font = crate::annotate::make_font(size, FW_NORMAL as i32, "Segoe UI");
+        let of = SelectObject(dc, font);
+        SetTextColor(dc, c);
+        let s: Vec<u16> = t.encode_utf16().collect();
+        TextOutW(dc, x, y, s.as_ptr(), s.len() as i32);
+        SelectObject(dc, of);
+        DeleteObject(font);
+    }
+    GdiFlush();
+    let mut px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+    for p in px.chunks_exact_mut(4) {
+        p[3] = 255;
+    }
+    SelectObject(dc, old);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    Image { x: 0, y: 0, w, h, px }
+}
+
+thread_local! {
+    static TRANSLATION: std::cell::RefCell<Option<Result<String, String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Sélection : T, zone tracée, attente de la traduction, photo, puis O pour la copier.
+unsafe extern "system" fn translate_timer(_: HWND, _: u32, id: usize, _: u32) {
+    let step = STEP.with(|s| {
+        s.set(s.get() + 1);
+        s.get()
+    });
+    match step {
+        1 => crate::overlay::test_key(b'T'),
+        2 => save_screen("traduction-1-avant.png"),
+        3 => crate::overlay::test_pick(windows_sys::Win32::Foundation::RECT { left: 140, top: 160, right: 860, bottom: 560 }),
+        _ => {
+            let done = crate::overlay::test_translation();
+            if done.is_none() && step < 60 {
+                return;
+            }
+            windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(std::ptr::null_mut(), id);
+            save_screen("traduction-2-apres.png");
+            let ok = matches!(done, Some(Ok(_)));
+            TRANSLATION.with(|t| *t.borrow_mut() = done);
+            if ok {
+                crate::overlay::test_key(b'O');
+            } else {
+                crate::overlay::cancel();
+            }
+        }
+    }
+}
+
+unsafe fn translate_steps(r: &mut String) {
+    let mut c = crate::config::get();
+    let before = c.clone();
+    c.translate_to = "fr".into();
+    crate::config::set_current(c);
+    STEP.with(|s| s.set(0));
+    windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(std::ptr::null_mut(), 0, 500, Some(translate_timer));
+    let res = crate::overlay::select_region(english_screen(), false);
+    let copied = crate::overlay::take_translation();
+    crate::config::set_current(before);
+    match TRANSLATION.with(|t| t.borrow_mut().take()) {
+        Some(Ok(t)) => {
+            let ok = t.contains("Français") || t.contains("French");
+            line(r, ok && res.is_none() && copied.as_deref().is_some_and(|c| c.contains("ordinateur")), "Traduction d'une zone", &t.replace("\r\n", " / "));
+        }
+        Some(Err(e)) => line(r, false, "Traduction d'une zone", &e),
+        None => line(r, false, "Traduction d'une zone", "aucune réponse"),
+    }
+    idle(r, "au repos après la traduction");
+}
+
+const PAGE_W: i32 = 500;
+const VIEW_H: i32 = 400;
+const HEADER: i32 = 40;
+
+thread_local! {
+    /// Page d'essai : hauteur, position, et résultat reçu.
+    static PAGE: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
+    static SCROLLED: std::cell::RefCell<Option<Option<crate::scroller::Done>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Dessine la page d'essai décalée de `y`, son en-tête restant collé en haut.
+unsafe fn draw_page(dc: windows_sys::Win32::Graphics::Gdi::HDC, y: i32, h: i32) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let fill = |r: RECT, c: u32| {
+        let b = CreateSolidBrush(c);
+        FillRect(dc, &r, b);
+        DeleteObject(b);
+    };
+    fill(RECT { left: 0, top: 0, right: PAGE_W, bottom: h }, 0x00FFFFFF);
+    let font = crate::annotate::make_font(16, FW_NORMAL as i32, "Segoe UI");
+    let of = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT as _);
+    let text = |x: i32, y: i32, t: &str| {
+        let s: Vec<u16> = t.encode_utf16().collect();
+        TextOutW(dc, x, y, s.as_ptr(), s.len() as i32);
+    };
+    for i in y / 26..(y + h) / 26 + 1 {
+        text(20, i * 26 - y + HEADER, &format!("Ligne {i} : la capture défilante assemble la page"));
+    }
+    fill(RECT { left: 0, top: 0, right: PAGE_W, bottom: HEADER }, 0x0042A9FC);
+    text(20, 8, "En-tête qui reste en haut");
+    SelectObject(dc, of);
+    DeleteObject(font);
+}
+
+unsafe extern "system" fn page_proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    match msg {
+        WM_MOUSEWHEEL => {
+            let turn = ((wp >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let (h, y) = PAGE.get();
+            PAGE.set((h, (y - turn * 78 / 120).clamp(0, h - VIEW_H)));
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let mem = CreateCompatibleDC(dc);
+            let bmp = CreateCompatibleBitmap(dc, PAGE_W, VIEW_H);
+            let old = SelectObject(mem, bmp);
+            draw_page(mem, PAGE.get().1, VIEW_H);
+            BitBlt(dc, 0, 0, PAGE_W, VIEW_H, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            EndPaint(hwnd, &ps);
+            0
+        }
+        crate::scroller::WM_SCROLL_DONE => {
+            let done = *Box::from_raw(lp as *mut Option<crate::scroller::Done>);
+            crate::scroller::close();
+            SCROLLED.with(|s| *s.borrow_mut() = Some(done));
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Lance une capture défilante et attend sa fin ; `stop_ms` : arrêt demandé après ce délai.
+unsafe fn scroll(receiver: HWND, zone: windows_sys::Win32::Foundation::RECT, stop_ms: u64) -> Option<crate::scroller::Done> {
+    crate::scroller::start(receiver, zone);
+    let t = std::time::Instant::now();
+    while SCROLLED.with(|s| s.borrow().is_none()) && t.elapsed().as_secs() < 40 {
+        pump(50);
+        if t.elapsed().as_millis() as u64 > stop_ms {
+            crate::scroller::finish();
+        }
+    }
+    SCROLLED.with(|s| s.borrow_mut().take()).flatten()
+}
+
+/// Page entière telle qu'elle devrait sortir, à la hauteur `h`.
+unsafe fn page_image(h: i32) -> Vec<u8> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let screen = GetDC(std::ptr::null_mut());
+    let dc = CreateCompatibleDC(screen);
+    let bi = crate::capture::bitmap_info(PAGE_W, -h);
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+    let old = SelectObject(dc, bmp);
+    draw_page(dc, 0, h);
+    GdiFlush();
+    let px = std::slice::from_raw_parts(bits as *const u8, (PAGE_W * h * 4) as usize).to_vec();
+    SelectObject(dc, old);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    ReleaseDC(std::ptr::null_mut(), screen);
+    px
+}
+
+fn save_image(dir: &Path, name: &str, img: &Image) {
+    if let Some(png) = crate::output::encode_png(img) {
+        let _ = std::fs::write(dir.join(name), png);
+    }
+}
+
+unsafe fn scroll_steps(r: &mut String, dir: &Path) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let class = crate::util::wide("ScreenAppTestPage");
+    let wc = WNDCLASSW { lpfnWndProc: Some(page_proc), hInstance: GetModuleHandleW(std::ptr::null()), lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+    RegisterClassW(&wc);
+    let (x, y) = (200, 80);
+    let zone = RECT { left: x, top: y, right: x + PAGE_W, bottom: y + VIEW_H };
+    let page = CreateWindowExW(WS_EX_TOPMOST, class.as_ptr(), class.as_ptr(), WS_POPUP | WS_VISIBLE, x, y, PAGE_W, VIEW_H, std::ptr::null_mut(), std::ptr::null_mut(), wc.hInstance, std::ptr::null());
+    // Page courte : défile jusqu'en bas et s'arrête seule. Page longue : arrêtée en route.
+    for (what, height, stop) in [("jusqu'en bas", 2000, u64::MAX), ("arrêtée en route", 60_000, 2500)] {
+        PAGE.set((height, 0));
+        windows_sys::Win32::Graphics::Gdi::InvalidateRect(page, std::ptr::null(), 0);
+        pump(300);
+        let t = std::time::Instant::now();
+        let done = scroll(page, zone, stop);
+        let ms = t.elapsed().as_millis();
+        let (ok, detail) = match &done {
+            None => (false, "aucune image".to_string()),
+            Some(d) => {
+                let want = page_image(d.image.h);
+                let same = d.image.px.chunks_exact(4).zip(want.chunks_exact(4)).all(|(a, b)| a[..3] == b[..3]);
+                let size = if stop == u64::MAX { d.image.h == height } else { d.image.h > VIEW_H && d.image.h < height };
+                (same && size, format!("{}x{} en {ms} ms, identique à la page : {same}", d.image.w, d.image.h))
+            }
+        };
+        line(r, ok, &format!("Capture défilante {what}"), &detail);
+        if let (false, Some(d)) = (ok, &done) {
+            save_image(dir, "defilement-echec.png", &d.image);
+        }
+    }
+    DestroyWindow(page);
+    for (name, paused) in [("defilement-barre.png", false), ("defilement-barre-pause.png", true)] {
+        if let Some(i) = crate::scroller::test_bar(3240, paused) {
+            save_image(dir, name, &i);
+        }
+    }
+    edge_step(r, dir);
+    idle(r, "au repos après les captures défilantes");
+    let _ = writeln!(r);
+}
+
+/// Vrai navigateur (Edge) : défilement animé, en-tête collant et bulle flottante.
+unsafe fn edge_step(r: &mut String, dir: &Path) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let mut html = String::from(
+        "<!doctype html><meta charset=utf-8><title>ScreenAppScroll</title><style>body{margin:0;font:16px Segoe UI}\
+         header{position:sticky;top:0;background:#fca942;padding:12px 24px}p{margin:14px 24px;max-width:640px}\
+         i{position:fixed;right:40px;bottom:30px;width:56px;height:56px;border-radius:28px;background:radial-gradient(#fff,#06c)}</style>\
+         <header>Sticky header</header><i></i>",
+    );
+    for i in 1..=45 {
+        let _ = write!(html, "<p>Paragraph {i}. The scrolling capture must keep every line exactly once, in order, number {}.</p>", i * 7919 % 1000);
+    }
+    let file = std::env::temp_dir().join("screenapp-scroll.html");
+    let _ = std::fs::write(&file, html);
+    let url = format!("file:///{}", file.to_string_lossy().replace('\\', "/"));
+    let profile = std::env::temp_dir().join("screenapp-edge");
+    let exe = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+    let child = std::process::Command::new(exe)
+        .args(["--no-first-run", "--window-position=0,0", "--window-size=1000,700", &format!("--user-data-dir={}", profile.display()), &format!("--app={url}")])
+        .spawn();
+    let Ok(mut child) = child else {
+        line(r, false, "Capture défilante dans Edge", "Edge introuvable");
+        return;
+    };
+    let title = crate::util::wide("ScreenAppScroll");
+    let mut win = std::ptr::null_mut();
+    for _ in 0..40 {
+        pump(500);
+        win = FindWindowW(std::ptr::null(), title.as_ptr());
+        if !win.is_null() {
+            break;
+        }
+    }
+    pump(3000);
+    let mut w = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    GetWindowRect(win, &mut w);
+    let zone = RECT { left: w.left + 20, top: w.top + 60, right: w.right - 20, bottom: w.bottom - 20 };
+    let receiver = CreateWindowExW(0, crate::util::wide("ScreenAppTestPage").as_ptr(), std::ptr::null(), WS_POPUP, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+    let t = std::time::Instant::now();
+    let done = if win.is_null() { None } else { scroll(receiver, zone, u64::MAX) };
+    let ms = t.elapsed().as_millis();
+    DestroyWindow(receiver);
+    let _ = child.kill();
+    match done {
+        None => line(r, false, "Capture défilante dans Edge", "aucune image"),
+        Some(d) => {
+            save_image(dir, "defilement-edge.png", &d.image);
+            // Chaque paragraphe lu une fois, dans l'ordre.
+            let img = d.image;
+            let (w, h) = (img.w, img.h);
+            let text = std::thread::spawn(move || crate::ocr::run(img)).join().ok().and_then(|t| t.ok()).unwrap_or_default();
+            let seen: Vec<u32> = text.split("Paragraph ").skip(1).filter_map(|t| t.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).collect();
+            let ordered = seen.windows(2).all(|p| p[0] < p[1]);
+            line(r, h > 1500 && ordered && seen.len() >= 40, "Capture défilante dans Edge", &format!("{w}x{h} en {ms} ms, {} paragraphes sur 45 lus, dans l'ordre : {ordered}", seen.len()));
+        }
+    }
+}
+
 /// Menu de l'icône : ouverture, photo, clavier, choix d'un élément, Échap, mémoire après fermeture.
 unsafe fn tray_steps(r: &mut String, hwnd: HWND, dir: &Path) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
@@ -461,6 +773,9 @@ pub fn run(hwnd: HWND, dir: &Path) {
 
     // Lecture du texte (OCR de Windows) sur une image d'exemple, et mémoire autour.
     unsafe { ocr_steps(&mut r) };
+
+    unsafe { translate_steps(&mut r) };
+    unsafe { scroll_steps(&mut r, dir) };
 
     // Barre de titre intégrée, puis menu de l'icône dessiné par l'app.
     unsafe { idle(&mut r, "au repos avant le test de la barre de titre") };
