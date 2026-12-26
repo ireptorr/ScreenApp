@@ -21,6 +21,7 @@ mod overlay;
 mod recorder;
 mod scroller;
 mod selftest;
+mod sharpen;
 mod stitch;
 mod toolbar;
 mod translate;

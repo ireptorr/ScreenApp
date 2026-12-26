@@ -265,6 +265,11 @@ fn translate_texts(texts: &[&str], to: &str) -> Result<(Vec<String>, String), St
     })
 }
 
+/// Test automatique : les paragraphes tels qu'ils seraient envoyés à la traduction.
+pub fn test_read(img: &Image) -> Vec<String> {
+    ocr::with_com(|| ocr::lines_any_language(img)).map(|l| blocks(l).into_iter().map(|b| b.text).collect()).unwrap_or_default()
+}
+
 /// Test automatique : chaque service séparément.
 pub fn test_services(text: &str, to: &str) -> [Result<(Vec<String>, String), String>; 2] {
     [translate_all(&[text], to), mymemory(&[text], to)]

@@ -5,7 +5,7 @@ RequestExecutionLevel user
 
 !define APP "ScreenApp"
 !ifndef VERSION
-  !define VERSION "1.1.0"
+  !define VERSION "1.1.1"
 !endif
 !define EXE "ScreenApp.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ScreenApp"
