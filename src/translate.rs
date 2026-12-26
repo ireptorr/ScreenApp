@@ -332,7 +332,8 @@ unsafe fn redraw(mut img: Image, blocks: &[Block], texts: &[String]) -> Option<I
         DeleteObject(brush);
     }
     GdiFlush();
-    img.px.copy_from_slice(std::slice::from_raw_parts(bits as *const u8, img.px.len()));
+    let len = img.px.len();
+    img.px.copy_from_slice(std::slice::from_raw_parts(bits as *const u8, len));
     let rects: Vec<RECT> = blocks.iter().map(|b| b.rect()).collect();
     for (i, ((b, (bg, fg)), text)) in blocks.iter().zip(&looks).zip(texts).enumerate() {
         let r = rects[i];
@@ -367,7 +368,7 @@ unsafe fn redraw(mut img: Image, blocks: &[Block], texts: &[String]) -> Option<I
         }
     }
     GdiFlush();
-    let mut px = std::slice::from_raw_parts(bits as *const u8, img.px.len()).to_vec();
+    let mut px = std::slice::from_raw_parts(bits as *const u8, len).to_vec();
     for a in px.iter_mut().skip(3).step_by(4) {
         *a = 255; // GDI laisse l'alpha à 0
     }
