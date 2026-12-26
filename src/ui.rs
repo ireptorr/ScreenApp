@@ -281,6 +281,7 @@ enum Act {
     Quit,
     SetLang(u8),
     SetTheme(u8),
+    PickTranslate,
     MenuPick(u8),
     MenuClose,
     ViewBack,
@@ -549,7 +550,8 @@ unsafe fn edit_in_viewer(hwnd: HWND, main: HWND) {
 struct Menu {
     kind: u8,
     anchor: R,
-    items: Vec<(String, bool)>, // libellé, coché ; le dernier est « Importer… »
+    items: Vec<(String, bool)>, // libellé, coché
+    import: bool,               // le dernier est « Importer… », séparé des autres
 }
 
 const MENU_ROW: f32 = 34.0;
@@ -558,7 +560,7 @@ const IC_IMPORT: &str = "\u{E8E5}";
 
 fn menu_rect(m: &Menu) -> R {
     let wdt = 290.0f32.max(m.anchor.w);
-    let h = m.items.len() as f32 * MENU_ROW + 8.0 + 9.0;
+    let h = m.items.len() as f32 * MENU_ROW + 8.0 + if m.import { 9.0 } else { 0.0 };
     let x = (m.anchor.x + m.anchor.w - wdt).max(SIDE_W + 8.0);
     let below = m.anchor.y + m.anchor.h + 6.0;
     let y = if below + h <= win_h() - 8.0 { below } else { (m.anchor.y - 6.0 - h).max(8.0) };
@@ -575,7 +577,8 @@ unsafe fn draw_menu(p: &mut Painter, m: &Menu) {
     let mut y = r.y + 4.0;
     let n = m.items.len();
     for (i, (label, checked)) in m.items.iter().enumerate() {
-        if i + 1 == n {
+        let import = m.import && i + 1 == n;
+        if import {
             p.separator(r.x + 8.0, y + 4.0, r.w - 16.0);
             y += 9.0;
         }
@@ -585,7 +588,7 @@ unsafe fn draw_menu(p: &mut Painter, m: &Menu) {
             p.fill(row, R_CTRL, P().card_hover);
         }
         let ic = R::new(row.x + 6.0, row.y, 22.0, row.h);
-        if i + 1 == n {
+        if import {
             p.center(IC_IMPORT, &p.f.icon, ic, P().muted);
         } else if *checked {
             p.center(IC_CHECK, &p.f.icon, ic, P().accent);
@@ -1755,17 +1758,17 @@ unsafe fn draw_home(p: &mut Painter, r: R, c: &config::Config) {
     y += 60.0 + 16.0;
 
     if y + 20.0 < win_h() {
-        p.left("Pendant la capture : 1 à 6 pour dessiner, S pour sélectionner, O pour copier le texte, C pour copier une couleur.", &p.f.small, R::new(r.x, y, r.w, 36.0), P().subtle);
+        p.left("Pendant la capture : 1 à 6 pour dessiner, O pour copier le texte, T pour traduire, D pour faire défiler, C pour copier une couleur.", &p.f.small, R::new(r.x, y, r.w, 36.0), P().subtle);
     }
 }
 
 unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
     page_header(p, r, "Capture", "Où vont tes captures, dans quel format, et comment.");
     // Carte « destination ».
-    let card = R::new(r.x, 108.0, r.w, 3.0 * 60.0 + 8.0);
+    let row_h = 54.0;
+    let card = R::new(r.x, 108.0, r.w, 4.0 * row_h + 8.0);
     mark(2, card);
     p.card(card);
-    let row_h = 60.0;
     let mut y = card.y + 4.0;
     let row = |y: f32| R::new(card.x + 20.0, y, card.w - 40.0, row_h);
 
@@ -1825,6 +1828,16 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
             p.center(&format!("{q} %"), &p.f.small_line, b, if sel { P().accent } else { P().muted });
         }
     }
+
+    p.separator(r3.x, y + row_h, r3.w);
+    y += row_h;
+
+    let r4 = row(y);
+    p.left("Traduire vers", &p.f.body_bold, R::new(r4.x, r4.y + 8.0, r4.w - 210.0, 20.0), P().text);
+    p.left("Le texte lu est traduit en ligne, l'image reste sur ce PC.", &p.f.small, R::new(r4.x, r4.y + 28.0, r4.w - 210.0, 24.0), P().muted);
+    let to = crate::translate::lang_name(crate::translate::target());
+    let to = if crate::translate::LANGS.iter().any(|l| l.0 == c.translate_to) { to } else { format!("Auto · {to}") };
+    p.chip(R::new(r4.x + r4.w - 186.0, r4.y + 10.0, 186.0, 34.0), &format!("{to}  ▾"), false, Act::PickTranslate);
 
     // Tuiles d'options.
     let tiles: [(&str, &str, bool, Act); 6] = [
@@ -2392,6 +2405,7 @@ unsafe fn act(a: Act) {
             }
         }
         Act::PickDest(i) => pick_dest(hwnd, i),
+        Act::PickTranslate => pick_translate(),
         Act::MenuPick(n) => menu_pick(hwnd, n as usize),
         Act::MenuClose => {
             with(|u| u.menu = None);
@@ -2503,13 +2517,34 @@ unsafe fn pick_dest(hwnd: HWND, i: u8) {
     let _ = hwnd;
     with(|u| {
         let anchor = u.hits.iter().find(|(_, a)| *a == Act::PickDest(i)).map(|(r, _)| *r).unwrap_or(R::new(win_w() - 300.0, 100.0, 186.0, 34.0));
-        u.menu = Some(Menu { kind: i, anchor, items });
+        u.menu = Some(Menu { kind: i, anchor, items, import: true });
     });
 }
 
-/// Choix fait dans la liste déroulante des hébergeurs.
+/// Rang de la liste des langues, à côté des trois types d'envoi.
+const MENU_TRANSLATE: u8 = 3;
+
+/// Liste des langues de traduction.
+fn pick_translate() {
+    use crate::translate::LANGS;
+    let cur = config::get().translate_to;
+    let known = LANGS.iter().any(|l| l.0 == cur);
+    let mut items = vec![("Auto".to_string(), !known)];
+    items.extend(LANGS.iter().map(|l| (crate::translate::lang_name(l.0), l.0 == cur)));
+    with(|u| {
+        let anchor = u.hits.iter().find(|(_, a)| *a == Act::PickTranslate).map(|(r, _)| *r).unwrap_or(R::new(win_w() - 300.0, 100.0, 186.0, 34.0));
+        u.menu = Some(Menu { kind: MENU_TRANSLATE, anchor, items, import: false });
+    });
+}
+
+/// Choix fait dans une liste déroulante (hébergeurs, langue de traduction).
 unsafe fn menu_pick(hwnd: HWND, n: usize) {
     let Some(Some((i, count))) = with(|u| u.menu.take().map(|m| (m.kind, m.items.len()))) else { return };
+    if i == MENU_TRANSLATE {
+        let code = n.checked_sub(1).and_then(|n| crate::translate::LANGS.get(n)).map_or("auto", |l| l.0);
+        config::update(|c| c.translate_to = code.into());
+        return;
+    }
     if n + 1 == count {
         if let Some(path) = crate::pick_sxcu(hwnd) {
             import_path(&path);
@@ -2957,10 +2992,11 @@ pub fn shots(main: HWND, dir: &std::path::Path) {
                 c.theme = theme.into();
                 config::set_current(c);
                 apply_theme();
-                let screens: [(&str, Page, u8); 10] = [
+                let screens: [(&str, Page, u8); 11] = [
                     ("tour", Page::Capture, 4),
                     ("home", Page::Home, 0),
                     ("capture", Page::Capture, 0),
+                    ("languages", Page::Capture, 5),
                     ("shortcuts", Page::Keys, 0),
                     ("upload", Page::Upload, 0),
                     ("hosts", Page::Upload, 1),
@@ -2983,6 +3019,7 @@ pub fn shots(main: HWND, dir: &std::path::Path) {
                     pump(250);
                     match extra {
                         1 => pick_dest(h, 0),
+                        5 => pick_translate(),
                         2 => {
                             if let Some(e) = crate::history::load().first().cloned() {
                                 open_viewer(&e);

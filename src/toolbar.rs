@@ -10,6 +10,8 @@ use windows_sys::Win32::Graphics::Gdi::*;
 pub enum Btn {
     Select,
     Text,
+    Translate,
+    Scroll,
     Tool(Tool),
     Color,
     Undo,
@@ -22,6 +24,8 @@ impl Btn {
         match self {
             Btn::Select => "Sélectionner la zone à capturer (S)",
             Btn::Text => "Copier le texte de la zone (O)",
+            Btn::Translate => "Traduire la zone (T)",
+            Btn::Scroll => "Capture défilante : la zone défile toute seule (D)",
             Btn::Tool(t) => t.label(),
             Btn::Color => "Couleur : ouvrir la palette (C : suivante, molette : épaisseur)",
             Btn::Undo => "Annuler le dernier trait (Ctrl+Z)",
@@ -31,6 +35,37 @@ impl Btn {
     }
 }
 
+/// À quoi sert la zone qu'on trace.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    Image,
+    Text,
+    Translate,
+    Scroll,
+}
+
+impl Pick {
+    fn button(self) -> Btn {
+        match self {
+            Pick::Image => Btn::Select,
+            Pick::Text => Btn::Text,
+            Pick::Translate => Btn::Translate,
+            Pick::Scroll => Btn::Scroll,
+        }
+    }
+}
+
+/// Boutons présents, selon le moment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Barre dès l'appui, avant de tracer la zone.
+    Top,
+    /// Sous une zone de l'écran déjà tracée.
+    Zone,
+    /// Retouche d'une image de l'historique : rien à faire défiler ni à remplacer.
+    Viewer,
+}
+
 pub struct Layout {
     pub bar: RECT,
     pub buttons: Vec<(Btn, RECT)>,
@@ -38,7 +73,7 @@ pub struct Layout {
 
 /// Barre fixe en haut, centrée sur le moniteur principal (mode « barre dès l'appui »).
 pub fn layout_top(origin: (i32, i32), mon_w: i32, scale: f32) -> Layout {
-    let mut l = layout_inner(true, scale);
+    let mut l = layout_inner(Kind::Top, scale);
     let w = l.bar.right - l.bar.left;
     let x = origin.0 + (mon_w - w) / 2;
     let y = origin.1 + (16.0 * scale) as i32;
@@ -47,8 +82,8 @@ pub fn layout_top(origin: (i32, i32), mon_w: i32, scale: f32) -> Layout {
 }
 
 /// Place la barre sous la sélection, sinon au-dessus, sinon à l'intérieur.
-pub fn layout(sel: RECT, screen_w: i32, screen_h: i32, scale: f32) -> Layout {
-    let mut l = layout_inner(false, scale);
+pub fn layout(kind: Kind, sel: RECT, screen_w: i32, screen_h: i32, scale: f32) -> Layout {
+    let mut l = layout_inner(kind, scale);
     let (width, height) = (l.bar.right, l.bar.bottom);
     let s = |v: f32| (v * scale).round() as i32;
     let margin = s(8.0);
@@ -80,20 +115,23 @@ impl Layout {
 }
 
 /// Barre placée en (0, 0).
-fn layout_inner(with_select: bool, scale: f32) -> Layout {
+fn layout_inner(kind: Kind, scale: f32) -> Layout {
     let s = |v: f32| (v * scale).round() as i32;
     let btn = s(34.0);
     let pad = s(4.0);
     let gap = s(10.0);
     let mut order: Vec<Option<Btn>> = Vec::new();
-    if with_select {
-        // Barre dès l'appui : deux façons de tracer la zone, en image ou en texte.
-        order.extend([Some(Btn::Select), Some(Btn::Text), None]);
+    if kind == Kind::Top {
+        // Barre dès l'appui : ce que deviendra la zone tracée (image, texte, traduction, défilement).
+        order.extend([Some(Btn::Select), Some(Btn::Text), Some(Btn::Translate), Some(Btn::Scroll), None]);
     }
     order.extend(Tool::ALL.iter().map(|t| Some(Btn::Tool(*t))));
     order.extend([None, Some(Btn::Color), Some(Btn::Undo), None]);
-    if !with_select {
-        order.push(Some(Btn::Text)); // zone déjà tracée : copier son texte
+    // Zone déjà tracée : ce qu'on peut encore en faire.
+    match kind {
+        Kind::Top => {}
+        Kind::Zone => order.extend([Some(Btn::Text), Some(Btn::Translate), Some(Btn::Scroll), None]),
+        Kind::Viewer => order.push(Some(Btn::Text)),
     }
     order.extend([Some(Btn::Cancel), Some(Btn::Ok)]);
     let width = pad * 2
@@ -144,8 +182,16 @@ unsafe fn with_pen(dc: HDC, color: u32, w: i32, f: impl FnOnce()) {
     DeleteObject(pen);
 }
 
+unsafe fn letter(dc: HDC, r: &RECT, text: &str, color: u32, size: i32, face: &str) {
+    centered(dc, r, text, color, make_font(size, FW_BOLD as i32, face));
+}
+
 unsafe fn glyph(dc: HDC, r: &RECT, text: &str, color: u32, size: i32) {
-    let font = make_font(size, FW_NORMAL as i32, "Segoe UI Symbol");
+    centered(dc, r, text, color, make_font(size, FW_NORMAL as i32, "Segoe UI Symbol"));
+}
+
+/// Texte centré dans `r` ; la police est libérée ensuite.
+unsafe fn centered(dc: HDC, r: &RECT, text: &str, color: u32, font: HFONT) {
     let of = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT as _);
     SetTextColor(dc, color);
@@ -162,7 +208,8 @@ pub struct Look {
     pub hover: Option<Btn>,
     pub can_undo: bool,
     pub picking: bool,
-    pub text: bool, // tracé en mode texte (copie du texte de la zone)
+    pub pick: Pick,
+    pub translated: bool, // la zone affiche sa traduction
 }
 
 pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
@@ -185,7 +232,7 @@ pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
     let lw = s(2.0);
     for (b, r) in &l.buttons {
         let inner = RECT { left: r.left + s(2.0), top: r.top + s(2.0), right: r.right - s(2.0), bottom: r.bottom - s(2.0) };
-        let active = if look.picking { *b == if look.text { Btn::Text } else { Btn::Select } } else { *b == Btn::Tool(look.tool) };
+        let active = if look.picking { *b == look.pick.button() } else { *b == Btn::Tool(look.tool) || (look.translated && *b == Btn::Translate) };
         if active {
             fill(dc, &inner, ACCENT);
         } else if look.hover == Some(*b) {
@@ -223,6 +270,27 @@ pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
                     fill(dc, &RECT { left: ix, top: y, right: ix + (iw as f32 * frac) as i32, bottom: y + lt }, fg);
                 }
             }
+            Btn::Translate => {
+                // Un caractère d'ailleurs devant un « A » : le signe habituel de la traduction.
+                let cell = |l: i32, t: i32| RECT { left: r.left + l, top: r.top + t, right: r.right + l, bottom: r.bottom + t };
+                letter(dc, &cell(-s(5.0), -s(4.0)), "\u{6587}", fg, s(14.0), "Yu Gothic UI");
+                letter(dc, &cell(s(6.0), s(4.0)), "A", fg, s(15.0), "Segoe UI");
+            }
+            Btn::Scroll => {
+                // Page, et flèche qui descend.
+                let mid = (x0 + x1) / 2;
+                with_pen(dc, fg, lw, || {
+                    MoveToEx(dc, x0, y0 + s(5.0), null_mut());
+                    LineTo(dc, x0, y0);
+                    LineTo(dc, x1, y0);
+                    LineTo(dc, x1, y0 + s(5.0));
+                    MoveToEx(dc, mid, y0 + s(5.0), null_mut());
+                    LineTo(dc, mid, y1);
+                    MoveToEx(dc, mid - s(5.0), y1 - s(5.0), null_mut());
+                    LineTo(dc, mid, y1);
+                    LineTo(dc, mid + s(5.0), y1 - s(5.0));
+                });
+            }
             Btn::Tool(Tool::Rect) => with_pen(dc, fg, lw, || {
                 Rectangle(dc, x0, y0 + s(2.0), x1, y1 - s(2.0));
             }),
@@ -247,15 +315,7 @@ pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
                 Polyline(dc, pts.as_ptr(), pts.len() as i32);
             }),
             Btn::Tool(Tool::Text) => {
-                let font = make_font(s(18.0), FW_BOLD as i32, "Segoe UI");
-                let of = SelectObject(dc, font);
-                SetBkMode(dc, TRANSPARENT as _);
-                SetTextColor(dc, fg);
-                let mut t = wide("T");
-                let mut rr = *r;
-                DrawTextW(dc, t.as_mut_ptr(), -1, &mut rr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                SelectObject(dc, of);
-                DeleteObject(font);
+                letter(dc, r, "T", fg, s(18.0), "Segoe UI");
             }
             Btn::Tool(Tool::Highlight) => {
                 fill(dc, &RECT { left: x0, top: y0 + s(4.0), right: x1, bottom: y1 - s(4.0) }, 0x0000C8FF);
@@ -288,7 +348,7 @@ pub unsafe fn draw(dc: HDC, l: &Layout, look: &Look, scale: f32) {
     if let Some(h) = look.hover {
         let font = make_font(s(13.0), FW_NORMAL as i32, "Segoe UI");
         let of = SelectObject(dc, font);
-        let text: Vec<u16> = crate::i18n::tr(h.label()).encode_utf16().collect();
+        let text: Vec<u16> = crate::i18n::tr(if look.translated && h == Btn::Text { "Copier la traduction (O)" } else { h.label() }).encode_utf16().collect();
         let mut sz = SIZE { cx: 0, cy: 0 };
         GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut sz);
         let pad = s(6.0);

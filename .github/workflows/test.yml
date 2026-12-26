@@ -19,6 +19,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-mingw-w64-x86-64 nsis
           rustup target add x86_64-pc-windows-gnu
+      - name: Assemblage des captures défilantes (tests)
+        run: rustc -O --test src/stitch.rs -o /tmp/stitch && /tmp/stitch
       - name: Compiler
         run: cargo build --release
       - name: Installateur
@@ -101,7 +103,7 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          $files = Get-ChildItem out\fenetre-*.png, out\menu-*.png, out\shots\*-fr-*.png, out\shots\traymenu-en-dark.png, out\shots\home-en-dark.png -ErrorAction SilentlyContinue
+          $files = Get-ChildItem out\fenetre-*.png, out\menu-*.png, out\traduction*.png, out\defilement*.png, out\overlay-toolbar.png, out\shots\*-fr-*.png, out\shots\traymenu-en-dark.png, out\shots\home-en-dark.png, out\shots\capture-en-dark.png, out\shots\upload-en-dark.png, out\shots\viewer-en-dark.png -ErrorAction SilentlyContinue
           foreach ($f in $files) {
             "===PNG $($f.Name)==="
             [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))

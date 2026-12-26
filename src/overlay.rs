@@ -7,7 +7,8 @@
 
 use crate::annotate::{self, make_font, Shape, Tool};
 use crate::capture::{bitmap_info, Image};
-use crate::toolbar::{self, Btn};
+use crate::toolbar::{self, Btn, Pick};
+use crate::translate::{self, Translated};
 use crate::util::{loword, point_from_lparam, wide};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
@@ -584,13 +585,27 @@ struct State {
     picked: Option<u32>,
     studio: bool,               // barre d'outils dès l'appui, dessin sur tout l'écran
     picking: bool,              // outil « Sélection » actif
-    text_mode: bool,            // la zone tracée sert à copier son texte (OCR)
+    pick: Pick,                 // à quoi sert la zone tracée
+    note: Option<Note>,         // traduction de la zone : en cours, faite ou impossible
+    scroll: Option<RECT>,       // zone à faire défiler, en coordonnées écran
+    copy: Option<String>,       // traduction à copier
     text_out: bool,             // le résultat est à lire en texte
     anchor: Option<(i32, i32)>, // début de la zone en mode studio
     bar_at: (i32, i32, i32),    // origine x, y et largeur du moniteur de la barre
     dirty: RECT,                // zone touchée par le dernier dessin des éléments mobiles
     view: Option<View>,         // visionneuse : image ouverte depuis l'historique
 }
+
+/// État de la traduction, affiché au-dessus de la zone.
+enum Note {
+    Busy(usize), // numéro de la demande : une réponse arrivée trop tard est ignorée
+    Done { label: String, text: String },
+    Failed(String),
+}
+
+/// wParam = numéro de la demande, lParam = Box<Result<Translated, String>>.
+const WM_TRANSLATED: u32 = WM_APP + 1;
+static REQUEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Visionneuse : l'image d'origine et sa place (réduite si besoin) sur l'écran.
 struct View {
@@ -617,17 +632,27 @@ fn inside(r: &RECT, p: (i32, i32)) -> bool {
 
 /// Affiche le sélecteur ; renvoie la zone choisie, annotations comprises.
 pub fn select_region(img: Image, annotate: bool) -> Option<Image> {
-    select(img, annotate, false, None, false).0
+    select(img, annotate, false, None, Pick::Image).0
 }
 
 /// Sélection d'une zone dont on veut le texte : l'image renvoyée est à lire, pas à enregistrer.
 pub fn select_text(img: Image) -> Option<Image> {
-    select(img, false, false, None, true).0
+    select(img, false, false, None, Pick::Text).0
 }
 
 /// La dernière sélection demandait-elle le texte de la zone (bouton Texte, touche O) ?
 pub fn take_text_request() -> bool {
     TEXT_WANTED.with(|t| t.replace(false))
+}
+
+/// Zone à faire défiler choisie pendant la dernière sélection (coordonnées écran).
+pub fn take_scroll_rect() -> Option<RECT> {
+    SCROLL.with(|s| s.take())
+}
+
+/// Traduction que la dernière sélection demande de copier.
+pub fn take_translation() -> Option<String> {
+    COPY.with(|c| c.take())
 }
 
 /// Visionneuse et retouche : affiche `orig` sur le moniteur `mon` (coordonnées écran)
@@ -656,13 +681,13 @@ pub fn view_and_edit(orig: Image, mon: RECT, bg: [u8; 3], scale: f32) -> Option<
         px.copy_from_slice(std::slice::from_raw_parts(canvas.bits, n));
     }
     let img = Image { x: mon.left, y: mon.top, w: mw, h: mh, px };
-    select(img, true, false, Some(View { orig, at, k }), false).0
+    select(img, true, false, Some(View { orig, at, k }), Pick::Image).0
 }
 
 /// Sélection seule (pour le GIF) : renvoie le rectangle en coordonnées écran.
 pub fn select_rect(img: Image) -> Option<RECT> {
     let (ox, oy) = (img.x, img.y);
-    select(img, false, true, None, false).1.map(|r| RECT { left: r.left + ox, top: r.top + oy, right: r.right + ox, bottom: r.bottom + oy })
+    select(img, false, true, None, Pick::Image).1.map(|r| RECT { left: r.left + ox, top: r.top + oy, right: r.right + ox, bottom: r.bottom + oy })
 }
 
 /// Couleur copiée avec la touche C pendant la sélection (0x00RRGGBB), le cas échéant.
@@ -673,9 +698,11 @@ pub fn take_picked_color() -> Option<u32> {
 thread_local! {
     static PICKED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     static TEXT_WANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SCROLL: std::cell::Cell<Option<RECT>> = const { std::cell::Cell::new(None) };
+    static COPY: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
 }
 
-fn select(img: Image, annotate: bool, rect_only: bool, view: Option<View>, text_mode: bool) -> (Option<Image>, Option<RECT>) {
+fn select(img: Image, annotate: bool, rect_only: bool, view: Option<View>, pick: Pick) -> (Option<Image>, Option<RECT>) {
     unsafe {
         let hinst = GetModuleHandleW(null());
         let class = wide("ScreenAppOverlay");
@@ -738,7 +765,10 @@ fn select(img: Image, annotate: bool, rect_only: bool, view: Option<View>, text_
             picked: None,
             studio: !rect_only && view.is_none() && crate::config::get().capture_toolbar,
             picking: true,
-            text_mode,
+            pick,
+            note: None,
+            scroll: None,
+            copy: None,
             text_out: false,
             anchor: None,
             bar_at: monitor_at(pt, (ix, iy, iw)),
@@ -808,6 +838,8 @@ fn select(img: Image, annotate: bool, rect_only: bool, view: Option<View>, text_
         match st {
             Some(st) => {
                 PICKED.with(|p| p.set(st.picked));
+                SCROLL.with(|s| s.set(st.scroll));
+                COPY.with(|c| c.set(st.copy));
                 TEXT_WANTED.with(|t| t.set(st.text_out && st.result.is_some()));
                 (st.result, st.out_rect)
             }
@@ -947,18 +979,16 @@ unsafe fn rerender(e: &mut Edit, full: &Src) {
 
 unsafe fn validate(hwnd: HWND) {
     end_text(hwnd, true);
-    // Mode texte (Entrée) : texte de tout l'écran.
-    let whole_text = with(|st| {
-        if !(st.text_mode && (st.picking || matches!(st.mode, Mode::Select { .. }))) {
-            return false;
+    // Entrée avant d'avoir tracé la zone : tout l'écran (un seul moniteur pour le défilement).
+    let whole = with(|st| {
+        if st.pick == Pick::Image || !((st.studio && st.picking) || matches!(st.mode, Mode::Select { .. })) {
+            return None;
         }
-        st.result = Some(st.full.crop(0, 0, st.w, st.h));
-        st.text_out = true;
-        st.done = true;
-        true
+        Some(if st.pick == Pick::Scroll { monitor_rect(st) } else { RECT { left: 0, top: 0, right: st.w, bottom: st.h } })
     })
-    .unwrap_or(false);
-    if whole_text {
+    .flatten();
+    if let Some(r) = whole {
+        use_zone(hwnd, r);
         return;
     }
     // Visionneuse : on redessine les annotations sur l'image d'origine, en pleine résolution.
@@ -993,6 +1023,102 @@ unsafe fn validate(hwnd: HWND) {
     if img.is_some() {
         finish(img);
     }
+}
+
+/// Zone tracée pour autre chose qu'une image : lue, traduite ou à faire défiler.
+/// Renvoie false si la zone est à capturer normalement.
+unsafe fn use_zone(hwnd: HWND, r: RECT) -> bool {
+    let pick = with(|st| st.pick).unwrap_or(Pick::Image);
+    match pick {
+        Pick::Image => return false,
+        Pick::Text => {
+            // Pixels d'origine, sans les dessins.
+            with(|st| {
+                st.result = Some(st.full.crop(r.left, r.top, r.right - r.left, r.bottom - r.top));
+                st.text_out = true;
+                st.done = true;
+            });
+        }
+        Pick::Scroll => {
+            with(|st| {
+                let (x, y) = (st.full.x, st.full.y);
+                st.scroll = Some(RECT { left: r.left + x, top: r.top + y, right: r.right + x, bottom: r.bottom + y });
+                st.done = true;
+            });
+        }
+        Pick::Translate => translate_zone(hwnd, r),
+    }
+    true
+}
+
+/// Moniteur sous le curseur, en coordonnées de l'image.
+fn monitor_rect(st: &State) -> RECT {
+    let (x, y) = (st.full.x, st.full.y);
+    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    unsafe { GetMonitorInfoW(MonitorFromPoint(POINT { x: st.cur.0 + x, y: st.cur.1 + y }, MONITOR_DEFAULTTOPRIMARY), &mut mi) };
+    let r = mi.rcMonitor;
+    RECT { left: r.left - x, top: r.top - y, right: r.right - x, bottom: r.bottom - y }
+}
+
+/// Garde la zone affichée et lance sa traduction ; le texte traduit la remplacera sur place.
+unsafe fn translate_zone(hwnd: HWND, r: RECT) {
+    with(|st| {
+        // On quitte la barre du haut pour l'édition de la zone, avec ses propres boutons.
+        if let Mode::Edit(e) = &mut st.mode {
+            if !e.shapes.is_empty() {
+                e.shapes.clear();
+                rerender(e, &st.full);
+            }
+            if let Some(d) = e.dim.take() {
+                st.dim = Some(d);
+            }
+        }
+        st.studio = false;
+        st.picking = false;
+        st.anchor = None;
+        st.pick = Pick::Translate;
+    });
+    begin_edit(r);
+    let id = REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let img = with(|st| {
+        st.note = Some(Note::Busy(id));
+        st.full.crop(r.left, r.top, r.right - r.left, r.bottom - r.top)
+    });
+    redraw(hwnd);
+    let Some(img) = img else { return };
+    crate::log::line(&format!("Traduction d'une zone {}x{}", img.w, img.h));
+    let to = translate::target();
+    let h = hwnd as isize;
+    std::thread::spawn(move || {
+        let p = Box::into_raw(Box::new(translate::run(img, to)));
+        if PostMessageW(h as HWND, WM_TRANSLATED, id, p as LPARAM) == 0 {
+            drop(Box::from_raw(p));
+        }
+    });
+}
+
+/// Réponse de la traduction : l'image traduite prend la place de la zone, dessins conservés.
+unsafe fn translated(hwnd: HWND, id: usize, r: Result<Translated, String>) {
+    with(|st| {
+        if !matches!(st.note, Some(Note::Busy(n)) if n == id) {
+            return;
+        }
+        st.note = Some(match r {
+            Ok(t) => {
+                if let Mode::Edit(e) = &mut st.mode {
+                    e.base.px = t.image.px;
+                    rerender(e, &st.full);
+                }
+                Note::Done { label: format!("{} → {}", translate::lang_name(&t.from), translate::lang_name(&t.to)).trim_start().to_string(), text: t.text }
+            }
+            Err(e) => {
+                crate::log::line(&format!("Traduction : {e}"));
+                Note::Failed(e)
+            }
+        });
+    });
+    redraw(hwnd);
 }
 
 unsafe fn undo(hwnd: HWND) {
@@ -1167,30 +1293,42 @@ unsafe fn press(hwnd: HWND, b: Btn) {
         Btn::Select => {
             with(|st| {
                 st.picking = true;
-                st.text_mode = false;
+                st.pick = Pick::Image;
             });
         }
-        Btn::Text => {
-            let done = with(|st| {
-                if st.studio {
-                    // Barre dès l'appui : la prochaine zone tracée donne son texte.
-                    st.picking = true;
-                    st.text_mode = true;
-                    st.anchor = None;
-                    return false;
+        Btn::Text | Btn::Translate | Btn::Scroll => {
+            let pick = match b {
+                Btn::Text => Pick::Text,
+                Btn::Translate => Pick::Translate,
+                _ => Pick::Scroll,
+            };
+            let zone = with(|st| {
+                if st.view.is_some() && pick != Pick::Text {
+                    return None; // visionneuse : ni traduction ni défilement
                 }
-                // Zone déjà tracée : on lit son texte (pixels d'origine, sans les dessins).
-                let r = match &st.mode {
-                    Mode::Edit(e) => e.sel,
-                    _ => return false,
-                };
-                st.result = Some(st.full.crop(r.left, r.top, r.right - r.left, r.bottom - r.top));
-                st.text_out = true;
-                st.done = true;
-                true
+                if let (Some(Note::Done { text, .. }), Pick::Text) = (&st.note, pick) {
+                    st.copy = Some(text.clone());
+                    st.done = true;
+                    return None;
+                }
+                if matches!(st.note, Some(Note::Busy(_) | Note::Done { .. })) && pick == Pick::Translate {
+                    return None; // déjà traduite, ou presque
+                }
+                st.pick = pick;
+                match &st.mode {
+                    // Zone déjà tracée : on s'en sert tout de suite.
+                    Mode::Edit(e) if !st.studio => Some(e.sel),
+                    // Barre dès l'appui : c'est la prochaine zone tracée qui compte.
+                    _ => {
+                        st.picking = true;
+                        st.anchor = None;
+                        None
+                    }
+                }
             })
-            .unwrap_or(false);
-            if done {
+            .flatten();
+            if let Some(r) = zone {
+                use_zone(hwnd, r);
                 return;
             }
         }
@@ -1198,7 +1336,7 @@ unsafe fn press(hwnd: HWND, b: Btn) {
             with(|st| {
                 st.tool = t;
                 st.picking = false;
-                st.text_mode = false;
+                st.pick = Pick::Image;
                 st.anchor = None;
             });
         }
@@ -1218,7 +1356,7 @@ unsafe fn press(hwnd: HWND, b: Btn) {
 fn toolbar_layout(st: &State) -> Option<toolbar::Layout> {
     match &st.mode {
         Mode::Edit(_) if st.studio => Some(toolbar::layout_top((st.bar_at.0, st.bar_at.1), st.bar_at.2, st.scale)),
-        Mode::Edit(e) => Some(toolbar::layout(e.sel, st.w, st.h, st.scale)),
+        Mode::Edit(e) => Some(toolbar::layout(if st.view.is_some() { toolbar::Kind::Viewer } else { toolbar::Kind::Zone }, e.sel, st.w, st.h, st.scale)),
         _ => None,
     }
 }
@@ -1245,12 +1383,12 @@ unsafe fn paint(hwnd: HWND) {
             }
             Mode::Select { anchor: None } => {
                 // Avant le clic : rappel des touches près du curseur (la loupe montre la position).
-                let hint = if st.text_mode {
-                    "Glisse sur le texte à copier · Échap : annuler"
-                } else if st.annotate {
-                    "Glisse pour capturer · Échap : annuler"
-                } else {
-                    "Glisse pour capturer · Maj en relâchant : dessiner · Échap : annuler"
+                let hint = match st.pick {
+                    Pick::Text => "Glisse sur le texte à copier · Échap : annuler",
+                    Pick::Translate => "Glisse sur le texte à traduire · Échap : annuler",
+                    Pick::Scroll => "Glisse sur la partie qui défile · Échap : annuler",
+                    Pick::Image if st.annotate => "Glisse pour capturer · Échap : annuler",
+                    Pick::Image => "Glisse pour capturer · Maj en relâchant : dessiner · Échap : annuler",
                 };
                 draw_hint(st, b, hint);
                 None
@@ -1266,10 +1404,11 @@ unsafe fn paint(hwnd: HWND) {
                         Some(r)
                     }
                     None => {
-                        let hint = if st.text_mode {
-                            "Glisse sur le texte à copier · Entrée : tout l'écran · Échap : annuler"
-                        } else {
-                            "Glisse pour capturer · 1 à 6 : dessiner · Entrée : tout l'écran · Échap : annuler"
+                        let hint = match st.pick {
+                            Pick::Text => "Glisse sur le texte à copier · Entrée : tout l'écran · Échap : annuler",
+                            Pick::Translate => "Glisse sur le texte à traduire · Entrée : tout l'écran · Échap : annuler",
+                            Pick::Scroll => "Glisse sur la partie qui défile · Entrée : tout l'écran · Échap : annuler",
+                            Pick::Image => "Glisse pour capturer · 1 à 6 : dessiner · Entrée : tout l'écran · Échap : annuler",
                         };
                         draw_hint(st, b, hint);
                         None
@@ -1316,7 +1455,14 @@ unsafe fn paint(hwnd: HWND) {
             FrameRect(b, &f, accent);
 
             // Étiquette "L × H" au-dessus de la sélection (ou dedans si pas la place).
-            let label: Vec<u16> = format!(" {} × {} ", r.right - r.left, r.bottom - r.top).encode_utf16().collect();
+            // Pendant une traduction, elle en donne l'état.
+            let label = match &st.note {
+                None => format!(" {} × {} ", r.right - r.left, r.bottom - r.top),
+                Some(Note::Busy(_)) => format!(" {} ", crate::i18n::tr("Traduction en cours…")),
+                Some(Note::Done { label, .. }) => format!(" {label} · {} ", crate::i18n::tr("O : copier le texte · Entrée : capturer · Échap : fermer")),
+                Some(Note::Failed(e)) => format!(" {} · {} ", crate::i18n::tr(e), crate::i18n::tr("Clic droit : autre zone · Échap : fermer")),
+            };
+            let label: Vec<u16> = label.encode_utf16().collect();
             let font = make_font((12.0 * st.scale) as i32 + 2, FW_NORMAL as i32, "Segoe UI");
             let of = SelectObject(b, font);
             let mut sz = SIZE { cx: 0, cy: 0 };
@@ -1334,7 +1480,7 @@ unsafe fn paint(hwnd: HWND) {
 
         if let Some(l) = toolbar_layout(st) {
             let can_undo = matches!(&st.mode, Mode::Edit(e) if !e.shapes.is_empty());
-            let look = toolbar::Look { tool: st.tool, color: current_color(st), hover: st.hover, can_undo, picking: st.studio && st.picking, text: st.text_mode };
+            let look = toolbar::Look { tool: st.tool, color: current_color(st), hover: st.hover, can_undo, picking: st.studio && st.picking, pick: st.pick, translated: matches!(st.note, Some(Note::Done { .. })) };
             toolbar::draw(b, &l, &look, st.scale);
         }
         draw_palette(st, b);
@@ -1499,6 +1645,12 @@ unsafe fn on_lbutton_down(hwnd: HWND, p: (i32, i32)) {
     redraw(hwnd);
 }
 
+/// Une zone minuscule est un simple clic ; le défilement a besoin de voir un bout de page.
+fn big_enough(r: &RECT, pick: Pick) -> bool {
+    let min = if pick == Pick::Scroll { 48 } else { 3 };
+    r.right - r.left > min && r.bottom - r.top > min
+}
+
 unsafe fn on_lbutton_up(hwnd: HWND) {
     ReleaseCapture();
     if with(|st| std::mem::take(&mut st.pal_drag) != 0).unwrap_or(false) {
@@ -1508,24 +1660,24 @@ unsafe fn on_lbutton_up(hwnd: HWND) {
     let studio_pick = with(|st| st.studio && st.picking && matches!(st.mode, Mode::Edit(_))).unwrap_or(false);
     if studio_pick {
         end_text(hwnd, true);
-        let img = with(|st| {
-            let a = st.anchor.take()?;
-            let r = norm(a, st.cur);
-            if r.right - r.left <= 3 || r.bottom - r.top <= 3 {
-                return None;
+        let zone = with(|st| {
+            let r = norm(st.anchor.take()?, st.cur);
+            big_enough(&r, st.pick).then_some(r)
+        })
+        .flatten();
+        let Some(r) = zone else {
+            redraw(hwnd);
+            return;
+        };
+        if use_zone(hwnd, r) {
+            return;
+        }
+        let img = with(|st| match &mut st.mode {
+            Mode::Edit(e) => {
+                rerender(e, &st.full);
+                Some(crop_comp(e, r))
             }
-            if st.text_mode {
-                // Texte de la zone : pixels d'origine, sans les dessins.
-                st.text_out = true;
-                return Some(st.full.crop(r.left, r.top, r.right - r.left, r.bottom - r.top));
-            }
-            match &mut st.mode {
-                Mode::Edit(e) => {
-                    rerender(e, &st.full);
-                    Some(crop_comp(e, r))
-                }
-                _ => None,
-            }
+            _ => None,
         })
         .flatten();
         if img.is_some() {
@@ -1538,7 +1690,7 @@ unsafe fn on_lbutton_up(hwnd: HWND) {
         Mode::Select { anchor } => {
             let r = anchor.map(|a| norm(a, st.cur));
             match r {
-                Some(r) if r.right - r.left > 3 && r.bottom - r.top > 3 => Some(r),
+                Some(r) if big_enough(&r, st.pick) => Some(r),
                 _ => {
                     *anchor = None; // simple clic : on recommence
                     None
@@ -1557,17 +1709,7 @@ unsafe fn on_lbutton_up(hwnd: HWND) {
     })
     .flatten();
     if let Some(r) = to_edit {
-        let text = with(|st| {
-            if !st.text_mode {
-                return false;
-            }
-            st.result = Some(st.full.crop(r.left, r.top, r.right - r.left, r.bottom - r.top));
-            st.text_out = true;
-            st.done = true;
-            true
-        })
-        .unwrap_or(false);
-        if text {
+        if use_zone(hwnd, r) {
             return;
         }
         if with(|st| st.rect_only).unwrap_or(false) {
@@ -1597,14 +1739,19 @@ unsafe fn on_key(hwnd: HWND, key: u16) {
         press(hwnd, Btn::Select);
         return;
     }
-    if key == b'O' as u16 && !ctrl {
-        // O : texte de la zone (OCR). Avant le tracé, la zone tracée donnera son texte.
+    // O : texte de la zone, T : traduction, D : défilement. Avant le tracé, la touche dit à quoi
+    // servira la zone (une deuxième fois : retour à l'image).
+    let zone_key = [(b'O', Btn::Text, Pick::Text), (b'T', Btn::Translate, Pick::Translate), (b'D', Btn::Scroll, Pick::Scroll)];
+    if let Some((_, btn, pick)) = zone_key.into_iter().find(|k| k.0 as u16 == key && !ctrl) {
+        if with(|st| st.rect_only).unwrap_or(false) {
+            return; // choix d'une zone pour le GIF
+        }
         let before = with(|st| matches!(st.mode, Mode::Select { .. })).unwrap_or(false);
         if before {
-            with(|st| st.text_mode = !st.text_mode);
+            with(|st| st.pick = if st.pick == pick { Pick::Image } else { pick });
             redraw(hwnd);
         } else {
-            press(hwnd, Btn::Text);
+            press(hwnd, btn);
         }
         return;
     }
@@ -1720,7 +1867,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let back = with(|st| matches!(st.mode, Mode::Edit(_)) && !st.studio && st.view.is_none()).unwrap_or(false);
             if back {
                 end_text(hwnd, false);
-                with(|st| st.mode = Mode::Select { anchor: None });
+                with(|st| {
+                    st.mode = Mode::Select { anchor: None };
+                    st.note = None;
+                });
                 redraw(hwnd);
             } else {
                 finish(None);
@@ -1756,6 +1906,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if ch >= 0x20 && ch != 0x7F {
                 edit_text(hwnd, |buf| buf.push(ch));
             }
+            0
+        }
+        WM_TRANSLATED => {
+            translated(hwnd, wp, *Box::from_raw(lp as *mut Result<Translated, String>));
             0
         }
         WM_CLOSE => {
@@ -1813,6 +1967,26 @@ pub fn test_pick(r: RECT) {
         });
         on_lbutton_up(h);
     }
+}
+
+/// Test automatique : appuie sur T (traduire) ou D (défiler).
+pub fn test_key(key: u8) {
+    unsafe {
+        let h = FindWindowW(wide("ScreenAppOverlay").as_ptr(), null());
+        if !h.is_null() {
+            on_key(h, key as u16);
+        }
+    }
+}
+
+/// Test automatique : la traduction affichée (texte ou erreur), une fois terminée.
+pub fn test_translation() -> Option<Result<String, String>> {
+    with(|st| match &st.note {
+        Some(Note::Done { label, text }) => Some(Ok(format!("{label} : {text}"))),
+        Some(Note::Failed(e)) => Some(Err(e.clone())),
+        _ => None,
+    })
+    .flatten()
 }
 
 pub fn test_open_palette() {

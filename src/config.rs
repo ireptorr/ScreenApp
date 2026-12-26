@@ -34,6 +34,7 @@ pub struct Config {
     pub folder: String,
     pub lang: String,  // auto, fr, en
     pub theme: String, // auto, dark, light
+    pub translate_to: String, // langue des traductions : auto, ou un code de translate::LANGS
     pub capture_toolbar: bool, // barre d'outils dès l'appui (sinon : capture directe)
     pub recent_colors: Vec<u32>, // couleurs personnalisées récentes (COLORREF)
     pub annotate: bool, // toujours ouvrir les outils de dessin (sinon : Maj au relâchement)
@@ -64,6 +65,7 @@ impl Default for Config {
             folder: crate::output::default_dir().to_string_lossy().into_owned(),
             lang: "auto".into(),
             theme: "auto".into(),
+            translate_to: "auto".into(),
             capture_toolbar: true,
             recent_colors: Vec::new(),
             annotate: false,
@@ -131,6 +133,7 @@ impl Config {
                 "capture_toolbar" => c.capture_toolbar = v == "1",
                 "lang" => c.lang = v.to_string(),
                 "theme" => c.theme = v.to_string(),
+                "translate_to" => c.translate_to = v.to_string(),
                 "recent_colors" => c.recent_colors = v.split(',').filter_map(|x| u32::from_str_radix(x.trim(), 16).ok()).take(6).collect(),
                 "sound" => c.sound = v == "1",
                 "format" => c.format = Format::ALL.into_iter().find(|f| f.ext() == v).unwrap_or(Format::Png),
@@ -176,14 +179,14 @@ impl Config {
             "# Réglages de ScreenApp (modifiables dans l'app)\r\n\
              save={}\r\nfolder={}\r\nannotate_always={}\r\nnotify={}\r\n\
              sound={}\r\nformat={}\r\njpeg_quality={}\r\ncursor={}\r\nhide_icons={}\r\n\
-             hotkey_region={},{}\r\nhotkey_full={},{}\r\nhotkey_gif={},{}\r\nhotkey_window={},{}\r\nimage_dest={}\r\nauto_upload={}\r\nfile_dest={}\r\ntext_dest={}\r\nimgur_client_id={}\r\nwelcome_done={}\r\ntray_hint_shown={}\r\ncapture_toolbar={}\r\nlang={}\r\ntheme={}\r\nrecent_colors={}\r\nimage_dest_v2=1\r\nimgbb_key={}\r\n",
+             hotkey_region={},{}\r\nhotkey_full={},{}\r\nhotkey_gif={},{}\r\nhotkey_window={},{}\r\nimage_dest={}\r\nauto_upload={}\r\nfile_dest={}\r\ntext_dest={}\r\nimgur_client_id={}\r\nwelcome_done={}\r\ntray_hint_shown={}\r\ncapture_toolbar={}\r\nlang={}\r\ntheme={}\r\nrecent_colors={}\r\nimage_dest_v2=1\r\nimgbb_key={}\r\ntranslate_to={}\r\n",
             b(self.save), self.folder, b(self.annotate), b(self.notify),
             b(self.sound), self.format.ext(), self.jpeg_quality, b(self.cursor), b(self.hide_icons),
             self.hk_region.mods, self.hk_region.vk, self.hk_full.mods, self.hk_full.vk,
             self.hk_gif.mods, self.hk_gif.vk, self.hk_window.mods, self.hk_window.vk,
             self.image_dest.key(), b(self.auto_upload), self.file_dest.key(), self.text_dest.key(), self.imgur_id, b(self.welcome_done), b(self.tray_hint_shown), b(self.capture_toolbar), self.lang, self.theme,
             self.recent_colors.iter().map(|c| format!("{c:06X}")).collect::<Vec<_>>().join(","),
-            self.imgbb_key,
+            self.imgbb_key, self.translate_to,
         );
         let p = path();
         if let Some(dir) = p.parent() {
