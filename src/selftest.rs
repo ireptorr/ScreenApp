@@ -501,6 +501,57 @@ unsafe fn scroll_steps(r: &mut String, dir: &Path) {
     let _ = writeln!(r);
 }
 
+fn edge(profile: &str, args: &[&str]) -> Option<std::process::Child> {
+    std::process::Command::new(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+        .args(["--no-first-run", &format!("--user-data-dir={}", std::env::temp_dir().join(profile).display())])
+        .args(args)
+        .spawn()
+        .ok()
+}
+
+const PARAGRAPH: &str = "Fake Name Generator generates random and fictional identities (names, addresses, phone numbers, birthdays and more) in many languages and countries, for testing software, filling in sample data and writing. It's free and needs no account. Signing in with Google, GitHub or Microsoft lets you save identities, place bulk orders and use the API. Privacy policy.";
+
+/// Paragraphe de page web avec du gras et un lien souligné (bug signalé sur la 1.1.0) : tous les
+/// mots doivent être lus, d'un seul tenant, à plusieurs tailles, sur fond sombre et clair.
+unsafe fn paragraph_steps(r: &mut String, dir: &Path) {
+    let body = PARAGRAPH
+        .replace("free", "<b>free</b>")
+        .replace("needs no account", "<b>needs no account</b>")
+        .replace("Google, GitHub", "<b>Google, GitHub</b>")
+        .replace("Privacy policy", "<a>Privacy policy</a>");
+    for (name, bg, fg, link) in [("sombre", "#17181c", "#e8e8ea", "#e8e8ea"), ("clair", "#fff", "#333", "#0645ad")] {
+        let mut html = format!(
+            "<!doctype html><meta charset=utf-8><style>body{{margin:0;background:{bg};color:{fg};overflow:hidden;font-family:Segoe UI}}\
+             div{{position:absolute;left:0;width:800px;padding:12px 20px;box-sizing:border-box;line-height:1.5}}a{{text-decoration:underline;color:{link}}}</style>"
+        );
+        let sizes = [13, 14, 15, 16, 19];
+        for (i, s) in sizes.iter().enumerate() {
+            let _ = write!(html, "<div style='top:{}px;font-size:{s}px'>{body}</div>", i * 145);
+        }
+        let file = std::env::temp_dir().join(format!("screenapp-{name}.html"));
+        let _ = std::fs::write(&file, html);
+        let url = format!("file:///{}", file.to_string_lossy().replace('\\', "/"));
+        let Some(mut child) = edge(&format!("screenapp-edge-{name}"), &["--kiosk", "--edge-kiosk-type=fullscreen", &url]) else { continue };
+        pump(9000);
+        let full = crate::capture::grab_virtual_screen(false, false);
+        let _ = child.kill();
+        let Some(full) = full else { continue };
+        for (i, s) in sizes.iter().enumerate() {
+            let part = full.crop(0, i as i32 * 145, 800, 145);
+            let copy = part.clone();
+            let blocks = std::thread::spawn(move || crate::translate::test_read(&copy)).join().unwrap_or_default();
+            let got: Vec<&str> = blocks.iter().flat_map(|b| b.split_whitespace()).collect();
+            let missing: Vec<&str> = PARAGRAPH.split_whitespace().filter(|w| !got.contains(w)).collect();
+            line(r, missing.is_empty() && blocks.len() == 1, &format!("Paragraphe {name} en {s} px"), &format!("{} bloc(s), mots manquants : {missing:?} ; lu : {}", blocks.len(), blocks.join(" | ")));
+            if *s == 15 {
+                if let Ok(Ok(t)) = std::thread::spawn(move || crate::translate::run(part, "fr")).join() {
+                    save_image(dir, &format!("paragraphe-{name}.png"), &t.image);
+                }
+            }
+        }
+    }
+}
+
 /// Vrai navigateur (Edge) : défilement animé, en-tête collant et bulle flottante.
 unsafe fn edge_step(r: &mut String, dir: &Path) {
     use windows_sys::Win32::Foundation::RECT;
@@ -517,12 +568,7 @@ unsafe fn edge_step(r: &mut String, dir: &Path) {
     let file = std::env::temp_dir().join("screenapp-scroll.html");
     let _ = std::fs::write(&file, html);
     let url = format!("file:///{}", file.to_string_lossy().replace('\\', "/"));
-    let profile = std::env::temp_dir().join("screenapp-edge");
-    let exe = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
-    let child = std::process::Command::new(exe)
-        .args(["--no-first-run", "--window-position=0,0", "--window-size=1000,700", &format!("--user-data-dir={}", profile.display()), &format!("--app={url}")])
-        .spawn();
-    let Ok(mut child) = child else {
+    let Some(mut child) = edge("screenapp-edge", &["--window-position=0,0", "--window-size=1000,700", &format!("--app={url}")]) else {
         line(r, false, "Capture défilante dans Edge", "Edge introuvable");
         return;
     };
@@ -788,6 +834,7 @@ pub fn run(hwnd: HWND, dir: &Path) {
     unsafe { ocr_steps(&mut r) };
 
     unsafe { translate_steps(&mut r) };
+    unsafe { paragraph_steps(&mut r, dir) };
     unsafe { scroll_steps(&mut r, dir) };
 
     // Barre de titre intégrée, puis menu de l'icône dessiné par l'app.

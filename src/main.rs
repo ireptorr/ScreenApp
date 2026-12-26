@@ -16,12 +16,12 @@ mod hotkeys;
 mod json;
 mod log;
 mod ocr;
-mod ocrlab;
 mod output;
 mod overlay;
 mod recorder;
 mod scroller;
 mod selftest;
+mod sharpen;
 mod stitch;
 mod toolbar;
 mod translate;
@@ -126,10 +126,6 @@ fn main() {
     // ou retirer la tâche de démarrage.
     if let Some(mode) = std::env::args().skip_while(|a| a != "--admin-task").nth(1) {
         std::process::exit(autostart::admin_task(&mode));
-    }
-    if let Some(d) = std::env::args().skip_while(|a| a != "--lab").nth(1) {
-        ocrlab::run(&d);
-        return;
     }
     let upload_arg = shellmenu::args();
     let background = std::env::args().any(|a| a == "--tray") || upload_arg.is_some();
