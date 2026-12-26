@@ -97,7 +97,7 @@ ScreenApp est un outil de capture d'écran pour Windows qui ne se fait pas remar
 - Marche par-dessus les jeux : l'image est lue directement sur la carte graphique (DXGI), donc les jeux DirectX, Vulkan et OpenGL en plein écran ne sortent pas en noir.
 - Loupe avec la couleur du pixel sous le curseur, que `C` copie.
 - Copie le texte d'une zone au lieu de l'image (`O`, ou *Copier le texte d'une zone* dans le menu de l'icône), lu par la reconnaissance de texte intégrée à Windows.
-- Traduit une zone (`T`) : la traduction remplace le texte directement à l'écran, prête à lire, copier ou capturer. Le texte est lu sur ton PC, puis seul ce texte part chez Google Traduction, jamais l'image. Les langues lisibles dépendent de celles installées dans *Paramètres > Heure et langue* : ajoute-y par exemple le japonais ou le russe pour les traduire.
+- Traduit une zone (`T`) : la traduction remplace le texte directement à l'écran, prête à lire, copier ou capturer. Le texte est lu sur ton PC, puis seul ce texte part chez Google Traduction (ou MyMemory si Google ne répond pas), jamais l'image. Les langues lisibles dépendent de celles installées dans *Paramètres > Heure et langue* : ajoute-y par exemple le japonais ou le russe pour les traduire.
 - Capture défilante (`D`) : trace la zone, elle défile toute seule et devient une seule grande image, jusqu'à ce que tu appuies sur `Échap` ou que la page se termine.
 
 **Annoter**

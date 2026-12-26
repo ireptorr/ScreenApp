@@ -1110,7 +1110,7 @@ unsafe fn translated(hwnd: HWND, id: usize, r: Result<Translated, String>) {
                     e.base.px = t.image.px;
                     rerender(e, &st.full);
                 }
-                Note::Done { label: format!("{} → {}", translate::lang_name(&t.from), translate::lang_name(&t.to)), text: t.text }
+                Note::Done { label: format!("{} → {}", translate::lang_name(&t.from), translate::lang_name(&t.to)).trim_start().to_string(), text: t.text }
             }
             Err(e) => {
                 crate::log::line(&format!("Traduction : {e}"));

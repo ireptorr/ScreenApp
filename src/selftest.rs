@@ -327,11 +327,24 @@ unsafe fn translate_steps(r: &mut String) {
     crate::config::set_current(before);
     match TRANSLATION.with(|t| t.borrow_mut().take()) {
         Some(Ok(t)) => {
-            let ok = t.contains("Français") || t.contains("French");
+            let ok = t.contains("→ Français") || t.contains("→ French");
             line(r, ok && res.is_none() && copied.as_deref().is_some_and(|c| c.contains("ordinateur")), "Traduction d'une zone", &t.replace("\r\n", " / "));
         }
         Some(Err(e)) => line(r, false, "Traduction d'une zone", &e),
         None => line(r, false, "Traduction d'une zone", "aucune réponse"),
+    }
+    // Les serveurs de GitHub sont parfois refusés par Google : on sait alors lequel a répondu.
+    let [google, spare] = crate::translate::test_services("The door is closed & the window's open.", "fr");
+    for (name, res) in [("Google", google), ("MyMemory", spare)] {
+        let (ok, detail) = match res {
+            Ok((t, from)) => (t[0].contains("porte"), format!("{from} : {}", t[0])),
+            Err(e) => (false, e),
+        };
+        line(r, ok, &format!("Traduction par {name}"), &detail);
+    }
+    let log = std::fs::read_to_string(crate::config::data_dir().join("screenapp.log")).unwrap_or_default();
+    for l in log.lines().filter(|l| l.contains("Traduction")) {
+        let _ = writeln!(r, "JOURNAL {l}");
     }
     idle(r, "au repos après la traduction");
 }

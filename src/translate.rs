@@ -1,5 +1,5 @@
 //! Traduction d'une zone : le texte est lu par Windows (rien ne quitte le PC à cette étape),
-//! traduit par Google Traduction, puis redessiné à sa place sur l'image.
+//! traduit par Google Traduction (MyMemory s'il ne répond pas), puis redessiné à sa place.
 //! Seul le texte lu part en ligne, jamais l'image.
 
 use crate::annotate::make_font;
@@ -11,8 +11,8 @@ use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::*;
 
 pub const NO_TEXT: &str = "Aucun texte trouvé dans cette zone";
-const OFFLINE: &str = "Google Traduction ne répond pas (connexion internet ?)";
-const REFUSED: &str = "Google Traduction refuse pour l'instant, réessaie dans quelques minutes";
+const OFFLINE: &str = "La traduction ne répond pas (connexion internet ?)";
+const REFUSED: &str = "La traduction est saturée, réessaie dans quelques minutes";
 
 /// Langues proposées : code, nom français, nom anglais.
 pub const LANGS: [(&str, &str, &str); 13] = [
@@ -190,6 +190,86 @@ fn parse(s: &str) -> Option<(String, String)> {
     Some((text, j.path("[2]").and_then(|l| l.str()).unwrap_or("").to_string()))
 }
 
+/// Service de secours, gratuit et sans clé : 500 octets par demande, quelques milliers de
+/// caractères par jour. Les paragraphes partent par petits groupes en parallèle.
+fn mymemory(texts: &[&str], to: &str) -> Result<(Vec<String>, String), String> {
+    let mut out = Vec::new();
+    let mut from = String::new();
+    for group in texts.chunks(6) {
+        let answers: Vec<_> = std::thread::scope(|s| {
+            let jobs: Vec<_> = group.iter().map(|t| s.spawn(move || mymemory_one(t, to))).collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err(REFUSED.into()))).collect()
+        });
+        for a in answers {
+            let (text, lang) = a?;
+            if from.is_empty() {
+                from = lang;
+            }
+            out.push(text);
+        }
+    }
+    Ok((out, from))
+}
+
+fn mymemory_one(text: &str, to: &str) -> Result<(String, String), String> {
+    let (mut out, mut from) = (String::new(), String::new());
+    for piece in pieces(text, 480) {
+        let url = format!("https://api.mymemory.translated.net/get?q={}&langpair=Autodetect%7C{to}", crate::upload::urlencode(&piece));
+        let (code, data) = crate::upload::get(&url, "")?;
+        let j = json::parse(&String::from_utf8_lossy(&data)).unwrap_or(Json::Null);
+        let status = j.path("responseStatus").map(|s| s.to_text()).unwrap_or_default();
+        let Some(t) = j.path("responseData.translatedText").and_then(|t| t.str()).filter(|_| code == 200 && status == "200") else {
+            crate::log::line(&format!("Traduction (MyMemory) : réponse {code} {status}"));
+            return Err(REFUSED.into());
+        };
+        join(&mut out, &t.replace("&#39;", "'").replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&"));
+        if from.is_empty() {
+            from = j.path("responseData.detectedLanguage").and_then(|l| l.str()).unwrap_or("").to_string();
+        }
+    }
+    Ok((out, from))
+}
+
+/// Coupe un texte entre deux mots, en morceaux d'au plus `max` octets.
+fn pieces(text: &str, max: usize) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut add = |part: &str, space: bool| {
+        let last = out.len() - 1;
+        if !out[last].is_empty() && out[last].len() + part.len() + 1 > max {
+            out.push(part.to_string());
+        } else {
+            if space && !out[last].is_empty() {
+                out[last].push(' ');
+            }
+            out[last].push_str(part);
+        }
+    };
+    for word in text.split_whitespace() {
+        if word.len() <= max {
+            add(word, true);
+        } else {
+            // Japonais, chinois : pas d'espace où couper.
+            word.chars().for_each(|c| add(c.encode_utf8(&mut [0; 4]), false));
+        }
+    }
+    out
+}
+
+/// Traduction par Google, sinon par le service de secours.
+fn translate_texts(texts: &[&str], to: &str) -> Result<(Vec<String>, String), String> {
+    translate_all(texts, to).or_else(|e| {
+        mymemory(texts, to).map_err(|m| {
+            crate::log::line(&format!("Traduction (MyMemory) : {m}"));
+            e
+        })
+    })
+}
+
+/// Test automatique : chaque service séparément.
+pub fn test_services(text: &str, to: &str) -> [Result<(Vec<String>, String), String>; 2] {
+    [translate_all(&[text], to), mymemory(&[text], to)]
+}
+
 /// Traduit chaque texte ; un par ligne dans la même requête, tant que Google rend autant de lignes.
 fn translate_all(texts: &[&str], to: &str) -> Result<(Vec<String>, String), String> {
     const MAX: usize = 3500; // caractères par requête
@@ -227,11 +307,11 @@ pub fn run(img: Image, to: &str) -> Result<Translated, String> {
     }
     let texts: Vec<&str> = found.iter().map(|b| b.text.as_str()).collect();
     let mut to = to;
-    let (mut lines, from) = translate_all(&texts, to)?;
+    let (mut lines, from) = translate_texts(&texts, to)?;
     // Texte déjà dans la langue voulue : vers l'anglais, plutôt que rien.
-    if base(&from) == base(to) && to != "en" {
+    if !from.is_empty() && base(&from) == base(to) && to != "en" {
         to = "en";
-        lines = translate_all(&texts, to)?.0;
+        lines = translate_texts(&texts, to)?.0;
     }
     let text = lines.join("\r\n");
     let image = unsafe { redraw(img, &found, &lines) }.ok_or("Mémoire insuffisante")?;

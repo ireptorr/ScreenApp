@@ -1834,7 +1834,7 @@ unsafe fn draw_capture(p: &mut Painter, r: R, c: &config::Config) {
 
     let r4 = row(y);
     p.left("Traduire vers", &p.f.body_bold, R::new(r4.x, r4.y + 8.0, r4.w - 210.0, 20.0), P().text);
-    p.left("Le texte lu est traduit par Google, l'image reste sur ce PC.", &p.f.small, R::new(r4.x, r4.y + 28.0, r4.w - 210.0, 24.0), P().muted);
+    p.left("Le texte lu est traduit en ligne, l'image reste sur ce PC.", &p.f.small, R::new(r4.x, r4.y + 28.0, r4.w - 210.0, 24.0), P().muted);
     let to = crate::translate::lang_name(crate::translate::target());
     let to = if crate::translate::LANGS.iter().any(|l| l.0 == c.translate_to) { to } else { format!("Auto · {to}") };
     p.chip(R::new(r4.x + r4.w - 186.0, r4.y + 10.0, 186.0, 34.0), &format!("{to}  ▾"), false, Act::PickTranslate);
