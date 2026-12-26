@@ -16,7 +16,7 @@
   <!-- texte -->
   <text x="276" y="176" font-family="Segoe UI Variable Display, Segoe UI, Inter, Helvetica, Arial, sans-serif" font-size="76" font-weight="600" fill="#F1EEEA" letter-spacing="-1">ScreenApp</text>
   <text x="280" y="224" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif" font-size="26" fill="#A39C93">Capture, annotate and share in one keystroke.</text>
-  <text x="280" y="262" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif" font-size="20" fill="#7A736B">Windows 10 / 11 · under 1 MB · free</text>
+  <text x="280" y="262" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif" font-size="20" fill="#7A736B">Windows 10 / 11 · about 1 MB · free</text>
   <!-- sélection de capture -->
   <g transform="translate(900 78)">
     <rect x="0" y="0" width="290" height="200" fill="#191714" stroke="#2D2925" stroke-width="2"/>

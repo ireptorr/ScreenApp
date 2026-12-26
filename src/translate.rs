@@ -285,20 +285,22 @@ fn is_plain(img: &Image, r: &RECT, bg: [u8; 3]) -> bool {
 }
 
 /// Jusqu'où le texte peut s'étendre sans rien recouvrir : une traduction est souvent plus longue.
-fn room(img: &Image, r: &RECT, h: i32, bg: [u8; 3]) -> RECT {
+/// `img` : la zone une fois l'ancien texte effacé ; `others` : la place des autres paragraphes.
+fn room(img: &Image, r: &RECT, others: &[RECT], h: i32, bg: [u8; 3]) -> RECT {
+    let taken = |n: &RECT| others.iter().any(|o| n.left < o.right && o.left < n.right && n.top < o.bottom && o.top < n.bottom);
     let mut a = *r;
     let step = (h / 2).max(4);
     let margin = 4;
     for _ in 0..60 {
         let next = RECT { left: a.right, top: r.top, right: a.right + step, bottom: r.bottom };
-        if next.right + margin > img.w || !is_plain(img, &RECT { right: next.right + margin, ..next }, bg) {
+        if next.right + margin > img.w || taken(&next) || !is_plain(img, &RECT { right: next.right + margin, ..next }, bg) {
             break;
         }
         a.right = next.right;
     }
     for _ in 0..h * 2 {
         let next = RECT { left: r.left, top: a.bottom, right: a.right, bottom: a.bottom + 1 + margin };
-        if next.bottom > img.h || !is_plain(img, &next, bg) {
+        if next.bottom > img.h || taken(&next) || !is_plain(img, &next, bg) {
             break;
         }
         a.bottom += 1;
@@ -306,7 +308,7 @@ fn room(img: &Image, r: &RECT, h: i32, bg: [u8; 3]) -> RECT {
     a
 }
 
-unsafe fn redraw(img: Image, blocks: &[Block], texts: &[String]) -> Option<Image> {
+unsafe fn redraw(mut img: Image, blocks: &[Block], texts: &[String]) -> Option<Image> {
     let dc = CreateCompatibleDC(null_mut());
     let bi = bitmap_info(img.w, -img.h);
     let mut bits: *mut core::ffi::c_void = null_mut();
@@ -329,10 +331,14 @@ unsafe fn redraw(img: Image, blocks: &[Block], texts: &[String]) -> Option<Image
         }
         DeleteObject(brush);
     }
-    for ((b, (bg, fg)), text) in blocks.iter().zip(&looks).zip(texts) {
-        let r = b.rect();
+    GdiFlush();
+    img.px.copy_from_slice(std::slice::from_raw_parts(bits as *const u8, img.px.len()));
+    let rects: Vec<RECT> = blocks.iter().map(|b| b.rect()).collect();
+    for (i, ((b, (bg, fg)), text)) in blocks.iter().zip(&looks).zip(texts).enumerate() {
+        let r = rects[i];
         let h = b.line_height();
-        let area = room(&img, &r, h, *bg);
+        let others: Vec<RECT> = rects.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, r)| *r).collect();
+        let area = room(&img, &r, &others, h, *bg);
         let t: Vec<u16> = text.encode_utf16().collect();
         // Taille d'origine, réduite jusqu'à tenir ; au pire, le bas dépasse plutôt que de couper le texte.
         let full = (h as f32 * 1.05) as i32;

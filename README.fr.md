@@ -19,7 +19,7 @@
 
 ---
 
-ScreenApp est un outil de capture d'écran pour Windows qui ne se fait pas remarquer. Une touche, tu dessines sur l'écran, tu choisis la zone : la capture est copiée, enregistrée et, si tu veux, envoyée en ligne avec le lien dans ton presse-papiers. Toute l'app tient dans un seul exécutable de moins de 1 Mo, à 0 % de processeur au repos dans la zone de notification.
+ScreenApp est un outil de capture d'écran pour Windows qui ne se fait pas remarquer. Une touche, tu dessines sur l'écran, tu choisis la zone : la capture est copiée, enregistrée et, si tu veux, envoyée en ligne avec le lien dans ton presse-papiers. Toute l'app tient dans un seul exécutable d'environ 1 Mo, à 0 % de processeur au repos dans la zone de notification.
 
 <table>
   <tr>
@@ -97,6 +97,8 @@ ScreenApp est un outil de capture d'écran pour Windows qui ne se fait pas remar
 - Marche par-dessus les jeux : l'image est lue directement sur la carte graphique (DXGI), donc les jeux DirectX, Vulkan et OpenGL en plein écran ne sortent pas en noir.
 - Loupe avec la couleur du pixel sous le curseur, que `C` copie.
 - Copie le texte d'une zone au lieu de l'image (`O`, ou *Copier le texte d'une zone* dans le menu de l'icône), lu par la reconnaissance de texte intégrée à Windows.
+- Traduit une zone (`T`) : la traduction remplace le texte directement à l'écran, prête à lire, copier ou capturer. Le texte est lu sur ton PC, puis seul ce texte part chez Google Traduction, jamais l'image. Les langues lisibles dépendent de celles installées dans *Paramètres > Heure et langue* : ajoute-y par exemple le japonais ou le russe pour les traduire.
+- Capture défilante (`D`) : trace la zone, elle défile toute seule et devient une seule grande image, jusqu'à ce que tu appuies sur `Échap` ou que la page se termine.
 
 **Annoter**
 - Rectangle, flèche, crayon, texte, surligneur et flou.
@@ -137,6 +139,7 @@ Pour désinstaller : *Paramètres > Applications*, comme n'importe quelle app. R
 | Capturer la fenêtre active | <kbd>Alt</kbd> + <kbd>Impr. écran</kbd> |
 | Enregistrer un GIF (appuie de nouveau pour arrêter) | <kbd>Maj</kbd> + <kbd>Impr. écran</kbd> |
 | Outils de dessin | <kbd>1</kbd> à <kbd>6</kbd>, <kbd>S</kbd> pour revenir à la sélection |
+| Copier le texte, traduire, capture défilante | <kbd>O</kbd>, <kbd>T</kbd>, <kbd>D</kbd> |
 | Capturer tout l'écran avec tes dessins | <kbd>Entrée</kbd> |
 | Annuler | <kbd>Échap</kbd>, clic droit, ou le raccourci une 2e fois |
 
